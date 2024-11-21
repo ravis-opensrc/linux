@@ -243,4 +243,14 @@ config CXL_ATL
 	depends on CXL_REGION
 	depends on ACPI_PRMT && AMD_NB
 
+config CXL_HMU
+	tristate "CXL: Hotness Monitoring Unit Driver"
+	depends on PERF_EVENTS
+	help
+	  Read data out from the CXL Hotness Monitoring Units (CHMU) and
+	  expose them through the perf AUX buffer framework for userspace
+	  and in-kernel consumers.
+
+	  If unsure, or if this kernel is built for production use, say N.
+
 endif
