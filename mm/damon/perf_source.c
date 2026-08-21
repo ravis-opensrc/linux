@@ -166,13 +166,15 @@ static int damon_perf_cpu_online(unsigned int cpu, struct hlist_node *node)
 	 * CPU's resources.  This has to happen before the counter is enabled,
 	 * since such a PMU needs its buffer attached before it starts.
 	 */
-	damon_perf_aux_select(event, perf_event);
-	if (event->ops && event->ops->init) {
-		int err = event->ops->init(event, cpu, perf_event);
+	{
+		int err = damon_perf_aux_select(event, perf_event);
 
+		if (!err && event->ops && event->ops->init)
+			err = event->ops->init(event, cpu, perf_event);
 		if (err) {
 			pr_warn_ratelimited("damon-perf: cpu %u %s init failed: %d\n",
-					    cpu, event->ops->name, err);
+					    cpu, event->ops ?
+					    event->ops->name : "aux", err);
 			/* Never enabled, so release it directly. */
 			perf_event_release_kernel(perf_event);
 			per_cpu(*perf->event, cpu) = NULL;
@@ -404,6 +406,12 @@ void damon_perf_probe_teardown(struct damon_ctx *ctx,
 			cpuhp_state_remove_instance(damon_perf_cpuhp_state,
 						    &event->hlist_node);
 			free_percpu(perf->event);
+			/*
+			 * The offline callback above ran the backend cleanup
+			 * for every CPU, so no drain can be in flight and the
+			 * dispatch state can be released.
+			 */
+			damon_perf_aux_free(event);
 		}
 		kfree(perf);
 		event->priv = NULL;
