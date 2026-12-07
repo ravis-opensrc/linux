@@ -157,18 +157,25 @@ static int damon_perf_bind_backend(struct damon_perf_probe_event *event,
 	err = damon_perf_aux_select(event, perf_event);
 	if (err)
 		return err;
-	if (event->ops)
-		return event->ops->init ?
-			event->ops->init(event, cpu, perf_event) : 0;
-	if (perf_event->pmu->capabilities & PERF_PMU_CAP_ITRACE)
-		return -EOPNOTSUPP;
-	return 0;
+	if (!event->ops) {
+		if (perf_event->pmu->capabilities & PERF_PMU_CAP_ITRACE)
+			return -EOPNOTSUPP;
+		return 0;
+	}
+	if (event->ops->init)
+		err = event->ops->init(event, cpu, perf_event);
+	if (!err)
+		per_cpu_ptr(event->aux_work, cpu)->perf_event = perf_event;
+	return err;
 }
 
 static void damon_perf_unbind_backend(struct damon_perf_probe_event *event,
 				      int cpu)
 {
-	if (event->ops && event->ops->cleanup)
+	if (!event->ops)
+		return;
+	per_cpu_ptr(event->aux_work, cpu)->perf_event = NULL;
+	if (event->ops->cleanup)
 		event->ops->cleanup(event, cpu);
 }
 

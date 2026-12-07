@@ -75,8 +75,23 @@ static void damon_aux_drain_work_fn(struct work_struct *work)
 {
 	struct damon_aux_drain_work *dw =
 		container_of(work, struct damon_aux_drain_work, work);
+	struct perf_event *perf_event = dw->perf_event;
 
 	dw->released = dw->event->ops->drain(dw->event, dw->cpu);
+
+	/*
+	 * perf_aux_output_begin() or perf_aux_output_end() disables a counter
+	 * that finds its non-overwrite buffer full, and advancing the tail
+	 * does not enable it again: that is left to the consumer.  DAMON
+	 * disables an armed counter only to release it, at teardown or CPU
+	 * offline, and neither can run while drain work is in flight, so a
+	 * counter found disabled here was stopped by a full buffer.  Restart
+	 * it whenever the drain released AUX space (even if all consumed
+	 * records were skipped).
+	 */
+	if (dw->released && perf_event &&
+	    READ_ONCE(perf_event->state) == PERF_EVENT_STATE_OFF)
+		perf_event_enable(perf_event);
 }
 
 /**

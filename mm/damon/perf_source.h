@@ -50,6 +50,7 @@ struct damon_perf_probe_event;
 struct damon_aux_drain_work {
 	struct work_struct work;
 	struct damon_perf_probe_event *event;
+	struct perf_event *perf_event; /* this CPU's counter, while bound */
 	int cpu;
 	unsigned long released; /* AUX bytes released by the last run */
 };
