@@ -65,6 +65,7 @@ struct damon_perf_probe_event {
 	/* AUX backend state; ops == NULL for overflow-handler PMUs */
 	const struct damon_perf_backend_ops *ops;
 	struct damon_aux_drain_work __percpu *aux_work;
+	void *aux_priv; /* backend-owned per-probe state */
 	cpumask_t aux_cpumask; /* CPUs with initialised AUX resources */
 };
 

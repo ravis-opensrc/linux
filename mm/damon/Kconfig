@@ -108,6 +108,18 @@ config DAMON_PERF_VAUX
 	  process the addresses belong to are configured through debugfs.  Say N
 	  on production systems.
 
+config DAMON_PERF_HOT_RECORD
+	bool "AUX backend for memory hotness units"
+	depends on DAMON_PERF_AUX && DAMON_PADDR
+	help
+	  Parses the fixed-size hot unit records that a memory hotness unit
+	  PMU, such as a memory expander's top-K hot address table or a CXL
+	  Hotness Monitoring Unit, writes into its perf AUX buffer, and reports
+	  each hot unit to DAMON as an access to its host physical address.
+
+	  A PMU driver claims the backend for its events by registering its
+	  struct pmu with damon_hot_record_register_pmu().
+
 config DAMON_VADDR_KUNIT_TEST
 	bool "Test for DAMON operations" if !KUNIT_ALL_TESTS
 	depends on DAMON_VADDR && KUNIT=y
