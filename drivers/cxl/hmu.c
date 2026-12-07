@@ -17,6 +17,7 @@
 #include <linux/list.h>
 #include <linux/math.h>
 #include <linux/pci.h>
+#include <linux/perf/hot_record.h>
 
 #include "cxlpci.h"
 #include "cxl.h"
@@ -116,6 +117,8 @@
 #define CXL_HMU_ATTR_CONFIG_EPOCH_MULT_MASK GENMASK(25, 14)
 #define CXL_HMU_ATTR_CONFIG_RANDOM_DS_MASK BIT(26)
 #define CXL_HMU_ATTR_CONFIG_DS_FACTOR_MASK GENMASK_ULL(34, 27)
+/* Write struct perf_hot_record entries instead of raw hotlist entries */
+#define CXL_HMU_ATTR_CONFIG_HOT_RECORD_MASK BIT_ULL(35)
 
 #define CXL_HMU_ATTR_CONFIG1_HOTNESS_THRESH_MASK GENMASK(31, 0)
 #define CXL_HMU_ATTR_CONFIG1_HOTNESS_GRANUAL_MASK GENMASK_ULL(63, 32)
@@ -151,6 +154,17 @@ struct cxl_hmu_info {
 	u8 epoch_scale;
 	u16 epoch_mult;
 	bool randomized_ds;
+
+	/* struct perf_hot_record output, for in-kernel consumers */
+	struct cxl_hmu *dev_hmu;
+	bool hot_record;
+	bool win_valid; /* the DPA -> HPA window below is usable */
+	bool epoch_open; /* current hotlist batch has not yet hit EPOCH_END */
+	u64 win_dpa;
+	u64 win_size;
+	u64 win_hpa;
+	u32 epoch_seq;
+	u32 epoch_us;
 
 	/* Protect both the device state for RMW and the pmu state */
 	raw_spinlock_t lock;
@@ -191,6 +205,7 @@ PMU_FORMAT_ATTR(epoch_scale, "config:10-13");
 PMU_FORMAT_ATTR(epoch_multiplier, "config:14-25");
 PMU_FORMAT_ATTR(randomized_downsampling, "config:26-26");
 PMU_FORMAT_ATTR(downsampling_factor, "config:27-34");
+PMU_FORMAT_ATTR(hot_record, "config:35-35");
 
 PMU_FORMAT_ATTR(hotness_threshold, "config1:0-31");
 PMU_FORMAT_ATTR(hotness_granual, "config1:32-63");
@@ -205,6 +220,7 @@ static struct attribute *cxl_hmu_format_attrs[] = {
 	&format_attr_epoch_multiplier.attr,
 	&format_attr_randomized_downsampling.attr,
 	&format_attr_downsampling_factor.attr,
+	&format_attr_hot_record.attr,
 	&format_attr_hotness_threshold.attr,
 	&format_attr_hotness_granual.attr,
 	&format_attr_range_base.attr,
@@ -382,7 +398,175 @@ static int cxl_hmu_event_init(struct perf_event *event)
 		return -EINVAL;
 	}
 
+	hmu->hot_record = FIELD_GET(CXL_HMU_ATTR_CONFIG_HOT_RECORD_MASK,
+				    event->attr.config);
+	if (hmu->hot_record) {
+		/*
+		 * Records carry host physical addresses.  The interrupt handler
+		 * cannot take the region locks, so look the translation up
+		 * here; without one the records keep the DPA and say so.
+		 */
+		hmu->win_valid = !cxl_hmu_dpa_window(hmu->dev_hmu,
+				(u64)hmu->range_base * SZ_256M, &hmu->win_dpa,
+				&hmu->win_size, &hmu->win_hpa);
+		if (!hmu->win_valid)
+			dev_info(dev, "no linear DPA to HPA window; records keep DPAs\n");
+		/* CXL r3.2 Section 8.2.8.3, Table 8-37 epoch length scale */
+		switch (hmu->epoch_scale) {
+		case CHMU_EPOCH_SCALE_100US:
+			hmu->epoch_us = 100U * hmu->epoch_mult;
+			break;
+		case CHMU_EPOCH_SCALE_1MS:
+			hmu->epoch_us = USEC_PER_MSEC * (u32)hmu->epoch_mult;
+			break;
+		case CHMU_INST0_SCALE_10MS:
+			hmu->epoch_us = 10U * USEC_PER_MSEC * hmu->epoch_mult;
+			break;
+		case CHMU_INST0_SCALE_100MS:
+			hmu->epoch_us = 100U * USEC_PER_MSEC * hmu->epoch_mult;
+			break;
+		case CHMU_INST0_SCALE_1S:
+			hmu->epoch_us = USEC_PER_SEC * (u32)hmu->epoch_mult;
+			break;
+		default:
+			hmu->epoch_us = 0;
+		}
+	}
+
 	event->cpu = hmu->on_cpu;
+	return 0;
+}
+
+static bool cxl_hmu_is_hot_record_event(struct perf_event *event)
+{
+	return !!FIELD_GET(CXL_HMU_ATTR_CONFIG_HOT_RECORD_MASK,
+			   event->attr.config);
+}
+
+/* Access kind and count validity shared by every record of this event */
+static u32 cxl_hmu_record_flags(struct cxl_hmu_info *hmu)
+{
+	u32 flags = 0;
+
+	switch (hmu->m2s_requests_to_track) {
+	case CHMU_INST0_CFG0_WHAT_NONTEE_R:
+	case CHMU_INST0_CFG0_WHAT_R:
+		flags = PERF_HOT_F_READS;
+		break;
+	case CHMU_INST0_CFG0_WHAT_NONTEE_W:
+	case CHMU_INST0_CFG0_WHAT_W:
+		flags = PERF_HOT_F_WRITES;
+		break;
+	default:
+		flags = PERF_HOT_F_READS | PERF_HOT_F_WRITES;
+	}
+	/* The counter value is invalid in always-on reporting mode */
+	if (hmu->reporting_mode == CHMU_MODE_ALWAYS_ON)
+		flags |= PERF_HOT_F_NO_COUNT;
+	return flags;
+}
+
+static void cxl_hmu_write_aux_record(struct cxl_hmu_buf *buf,
+				     const struct perf_hot_record *rec)
+{
+	const size_t rsz = sizeof(*rec);
+	size_t tail_room = buf->length - buf->pos;
+
+	if (likely(tail_room >= rsz)) {
+		memcpy(buf->base + buf->pos, rec, rsz);
+		buf->pos = (buf->pos + rsz) % buf->length;
+	} else {
+		memcpy(buf->base + buf->pos, rec, tail_room);
+		memcpy(buf->base, (const u8 *)rec + tail_room, rsz - tail_room);
+		buf->pos = rsz - tail_room;
+	}
+}
+
+/*
+ * Move hotlist entries into the AUX buffer as struct perf_hot_record, one
+ * per hot unit, translated to host physical addresses.  Unlike the raw
+ * format, only as many entries as there is AUX room for are taken, and the
+ * device Head advances only over those, so the rest stay on the hotlist for
+ * the next interrupt instead of overwriting unconsumed AUX data.
+ */
+static int cxl_hmu_update_aux_records(struct cxl_hmu_info *hmu, bool stop)
+{
+	const size_t rsz = sizeof(struct perf_hot_record);
+	struct perf_output_handle *handle = &hmu->handle;
+	struct cxl_hmu_buf *buf = perf_get_aux(handle);
+	struct perf_event *event = handle->event;
+	u64 offset = readq(hmu->base + CHMU_INST0_HOTLIST_OFFSET_REG);
+	u64 status = readq(hmu->base + CHMU_INST0_STATUS_REG);
+	u8 width = FIELD_GET(CHMU_INST0_STATUS_COUNTER_WIDTH_MSK, status);
+	u16 top = FIELD_GET(CHMU_INST0_CAP0_HOTLIST_SIZE_MSK,
+			    readq(hmu->base + CHMU_INST0_CAP0_REG));
+	u16 head = readw(hmu->base + CHMU_INST0_HEAD_REG);
+	u16 tail = readw(hmu->base + CHMU_INST0_TAIL_REG);
+	struct perf_hot_record rec;
+	u32 flags = cxl_hmu_record_flags(hmu);
+	u64 cmax;
+	size_t size = 0;
+
+	if (!buf || !top || !width || width >= 64) {
+		if (buf)
+			perf_aux_output_end(handle, 0);
+		return -EINVAL;
+	}
+
+	cmax = GENMASK_ULL(width - 1, 0);
+	if (head != tail && !hmu->epoch_open) {
+		hmu->epoch_seq++;
+		hmu->epoch_open = true;
+	}
+
+	rec = (struct perf_hot_record) {
+		.magic = PERF_HOT_RECORD_MAGIC,
+		.version = PERF_HOT_RECORD_VERSION,
+		.unit_shift = hmu->hot_gran,
+		.epoch = hmu->epoch_seq,
+		.epoch_us = hmu->epoch_us,
+	};
+
+	while (head != tail && size + rsz <= handle->size) {
+		u64 ent = readq(hmu->base + offset + head * 8);
+		u64 dpa = (ent >> width) << hmu->hot_gran;
+
+		rec.flags = flags;
+		rec.count = ent & cmax;
+		if (rec.count == cmax)
+			rec.flags |= PERF_HOT_F_COUNT_SAT;
+		if (hmu->win_valid && dpa >= hmu->win_dpa &&
+		    dpa - hmu->win_dpa < hmu->win_size) {
+			rec.addr = hmu->win_hpa + (dpa - hmu->win_dpa);
+		} else {
+			rec.addr = dpa;
+			rec.flags |= PERF_HOT_F_DEVADDR;
+		}
+		head = (head + 1) % top;
+		if (head == tail) {
+			rec.flags |= PERF_HOT_F_EPOCH_END;
+			if (FIELD_GET(CHMU_INST0_STATUS_OVRFLW, status))
+				rec.flags |= PERF_HOT_F_TRUNCATED;
+			hmu->epoch_open = false;
+		}
+		cxl_hmu_write_aux_record(buf, &rec);
+		size += rsz;
+	}
+
+	if (head != tail)
+		perf_aux_output_flag(handle, PERF_AUX_FLAG_TRUNCATED);
+
+	/* Records before the head that publishes them */
+	smp_wmb();
+	perf_aux_output_end(handle, size);
+	writew(head, hmu->base + CHMU_INST0_HEAD_REG);
+
+	if (!stop && head == tail) {
+		buf = perf_aux_output_begin(handle, event);
+		if (!buf)
+			return -EINVAL;
+		buf->pos = handle->head % buf->length;
+	}
 	return 0;
 }
 
@@ -408,6 +592,9 @@ static int cxl_hmu_update_aux(struct cxl_hmu_info *hmu, bool stop)
 
 	if (!buf)
 		return -EINVAL;
+
+	if (hmu->hot_record)
+		return cxl_hmu_update_aux_records(hmu, stop);
 
 	avail = buf->length > buf->pos + sizeof(header) ?
 		buf->length - buf->pos - sizeof(header) : 0;
@@ -482,6 +669,7 @@ static int __cxl_hmu_start(struct perf_event *event, int flags)
 				 readq(hmu->base + CHMU_INST0_CAP0_REG));
 
 	hwc->state = 0;
+	hmu->epoch_open = false;
 	status = readq(hmu->base + CHMU_INST0_STATUS_REG);
 	if (FIELD_GET(CHMU_INST0_STATUS_ENABLED, status)) {
 		dev_dbg(dev, "trace already started\n");
@@ -531,9 +719,13 @@ static int __cxl_hmu_start(struct perf_event *event, int flags)
 	if (i % 64)
 		writeq(val, hmu->base + bitmap_base + (i / 64) * 8);
 
-	/* Set notification threshold to half of buffer */
+	/*
+	 * Set notification threshold to half of buffer, or 1 for an in-kernel
+	 * consumer so any non-empty hotlist notifies per CXL r3.2 Table 8-37
+	 * (entries >= threshold).
+	 */
 	val = FIELD_PREP(CHMU_INST0_CFG2_FILLTHRESH_THRESHOLD_MSK,
-			 list_len / 2);
+			 hmu->hot_record ? 1 : list_len / 2);
 	writeq(val, hmu->base + CHMU_INST0_CFG2_REG);
 
 	/*
@@ -729,6 +921,13 @@ static void cxl_hmu_perf_unregister(void *_info)
 	perf_pmu_unregister(&info->pmu);
 }
 
+static void cxl_hmu_damon_unregister(void *_info)
+{
+	struct cxl_hmu_info *info = _info;
+
+	damon_hot_record_unregister_pmu(&info->pmu);
+}
+
 static void cxl_hmu_cpuhp_remove(void *_info)
 {
 	struct cxl_hmu_info *info = _info;
@@ -758,6 +957,7 @@ static int cxl_hmu_probe(struct device *dev)
 		if (!info)
 			return -ENOMEM;
 
+		info->dev_hmu = hmu;
 		info->on_cpu = -1;
 		info->base = hmu->base + 0x10 + inst_len * i;
 
@@ -825,6 +1025,18 @@ static int cxl_hmu_probe(struct device *dev)
 
 		rc = devm_add_action_or_reset(dev, cxl_hmu_perf_unregister,
 					      info);
+		if (rc)
+			return rc;
+
+		/* Let DAMON parse this PMU's hot_record output */
+		rc = damon_hot_record_register_pmu(&info->pmu,
+						   cxl_hmu_is_hot_record_event);
+		if (!rc)
+			rc = devm_add_action_or_reset(dev,
+						      cxl_hmu_damon_unregister,
+						      info);
+		else if (rc == -EOPNOTSUPP)
+			rc = 0;
 		if (rc)
 			return rc;
 	}
