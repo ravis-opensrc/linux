@@ -158,7 +158,7 @@ static int damon_perf_bind_backend(struct damon_perf_probe_event *event,
 	if (err)
 		return err;
 	if (!event->ops) {
-		if (perf_event->pmu->capabilities & PERF_PMU_CAP_ITRACE)
+		if (has_aux(perf_event))
 			return -EOPNOTSUPP;
 		return 0;
 	}

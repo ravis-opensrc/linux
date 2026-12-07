@@ -99,10 +99,10 @@ static void damon_aux_drain_work_fn(struct work_struct *work)
  * @event: DAMON probe event that will own the selected backend.
  * @perf_event: created perf event used for capability and PMU matching.
  *
- * Called after the first perf_event for the probe is created.  A PMU that
- * writes into an AUX buffer advertises PERF_PMU_CAP_ITRACE; for such a PMU,
- * look up a registered backend that claims it and allocate the per-CPU drain
- * work used to dispatch that backend's drain callback.
+ * Called after the first perf_event for the probe is created.  For a PMU that
+ * can write into an AUX buffer, that is one with a setup_aux() callback, look
+ * up a registered backend that claims it and allocate the per-CPU drain work
+ * used to dispatch that backend's drain callback.
  *
  * PMUs that report through the overflow handler keep ops == NULL.
  *
@@ -119,7 +119,7 @@ int damon_perf_aux_select(struct damon_perf_probe_event *event,
 	if (event->ops)
 		return 0; /* already assigned */
 
-	if (!(perf_event->pmu->capabilities & PERF_PMU_CAP_ITRACE))
+	if (!has_aux(perf_event))
 		return 0; /* not an AUX-writing PMU */
 
 	ops = damon_perf_aux_find_backend(perf_event);
