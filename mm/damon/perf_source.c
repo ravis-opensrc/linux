@@ -25,6 +25,7 @@ struct damon_perf_probe_state {
 	struct perf_event * __percpu *event;
 	/* single-instance probes (system-wide PMU) */
 	struct perf_event *single_event;
+	int single_cpu; /* the CPU single_event is bound to */
 };
 
 static void damon_perf_overflow(struct perf_event *perf_event,
@@ -136,6 +137,41 @@ static void damon_perf_event_init_attr(struct damon_perf_probe_event *event,
 		attr->sample_period = event->attr.sample_period;
 }
 
+/*
+ * A PMU that records into an AUX trace buffer reports through a backend
+ * rather than the overflow handler.  Bind the backend on the first counter
+ * created for this probe, then give it the resources of @cpu.  This has to
+ * happen before the counter is enabled, since such a PMU needs its buffer
+ * attached before it starts.
+ *
+ * Return: 0 if @perf_event may be enabled, or a negative error code.  An AUX
+ * PMU that no registered backend claims is refused: the overflow handler
+ * never sees its records, and with no buffer attached its counter would only
+ * fail to schedule.
+ */
+static int damon_perf_bind_backend(struct damon_perf_probe_event *event,
+				   int cpu, struct perf_event *perf_event)
+{
+	int err;
+
+	err = damon_perf_aux_select(event, perf_event);
+	if (err)
+		return err;
+	if (event->ops)
+		return event->ops->init ?
+			event->ops->init(event, cpu, perf_event) : 0;
+	if (perf_event->pmu->capabilities & PERF_PMU_CAP_ITRACE)
+		return -EOPNOTSUPP;
+	return 0;
+}
+
+static void damon_perf_unbind_backend(struct damon_perf_probe_event *event,
+				      int cpu)
+{
+	if (event->ops && event->ops->cleanup)
+		event->ops->cleanup(event, cpu);
+}
+
 static int damon_perf_cpu_online(unsigned int cpu, struct hlist_node *node)
 {
 	struct damon_perf_probe_event *event = hlist_entry(node,
@@ -143,6 +179,7 @@ static int damon_perf_cpu_online(unsigned int cpu, struct hlist_node *node)
 	struct damon_perf_probe_state *perf = event->priv;
 	struct perf_event_attr attr;
 	struct perf_event *perf_event;
+	int err;
 
 	if (!perf)
 		return 0;
@@ -159,27 +196,16 @@ static int damon_perf_cpu_online(unsigned int cpu, struct hlist_node *node)
 	}
 	per_cpu(*perf->event, cpu) = perf_event;
 
-	/*
-	 * A PMU that records into an AUX trace buffer reports through a
-	 * backend rather than the overflow handler.  Bind the backend on the
-	 * first CPU that creates an event for this probe, then give it this
-	 * CPU's resources.  This has to happen before the counter is enabled,
-	 * since such a PMU needs its buffer attached before it starts.
-	 */
-	{
-		int err = damon_perf_aux_select(event, perf_event);
-
-		if (!err && event->ops && event->ops->init)
-			err = event->ops->init(event, cpu, perf_event);
-		if (err) {
-			pr_warn_ratelimited("damon-perf: cpu %u %s init failed: %d\n",
-					    cpu, event->ops ?
-					    event->ops->name : "aux", err);
-			/* Never enabled, so release it directly. */
-			perf_event_release_kernel(perf_event);
-			per_cpu(*perf->event, cpu) = NULL;
-			return 0;
-		}
+	err = damon_perf_bind_backend(event, cpu, perf_event);
+	if (err) {
+		pr_warn_ratelimited("damon-perf: cpu %u AUX backend %s: %d\n",
+				    cpu, event->ops ? event->ops->name : "none",
+				    err);
+		/* Never enabled, so release it directly. */
+		perf_event_release_kernel(perf_event);
+		per_cpu(*perf->event, cpu) = NULL;
+		/* Refuse an unclaimed AUX PMU so setup fails cleanly. */
+		return err == -EOPNOTSUPP ? err : 0;
 	}
 
 	perf_event_enable(perf_event);
@@ -199,8 +225,7 @@ static int damon_perf_cpu_offline(unsigned int cpu, struct hlist_node *node)
 	perf_event = per_cpu(*perf->event, cpu);
 	if (perf_event) {
 		perf_event_disable(perf_event);
-		if (event->ops && event->ops->cleanup)
-			event->ops->cleanup(event, cpu);
+		damon_perf_unbind_backend(event, cpu);
 		perf_event_release_kernel(perf_event);
 		per_cpu(*perf->event, cpu) = NULL;
 	}
@@ -325,6 +350,18 @@ int damon_perf_probe_setup(struct damon_ctx *ctx,
 				err);
 			goto free_perf;
 		}
+		/* A system-wide AUX PMU has one buffer, on the event's CPU. */
+		cpu = perf->single_event->cpu;
+		err = damon_perf_bind_backend(event, cpu, perf->single_event);
+		if (err) {
+			pr_warn("damon-perf: single-instance AUX backend %s: %d\n",
+				event->ops ? event->ops->name : "none", err);
+			perf_event_release_kernel(perf->single_event);
+			perf->single_event = NULL;
+			damon_perf_aux_free(event);
+			goto free_perf;
+		}
+		perf->single_cpu = cpu;
 		perf_event_enable(perf->single_event);
 		/*
 		 * Ownership is already held via the per-PMU owner->refcount
@@ -350,6 +387,7 @@ int damon_perf_probe_setup(struct damon_ctx *ctx,
 
 free_event:
 	free_percpu(perf->event);
+	damon_perf_aux_free(event);
 free_perf:
 	kfree(perf);
 	event->priv = NULL;
@@ -391,12 +429,15 @@ void damon_perf_probe_teardown(struct damon_ctx *ctx,
 		if (perf->single_event) {
 			/*
 			 * Single-instance probe: no cpuhp instance was added,
-			 * so release the one counter.  disable() also quiesces
-			 * any pending overflow before the release.
+			 * so disable the counter first to quiesce any pending
+			 * IRQ/overflow before releasing the AUX buffer and
+			 * counter.
 			 */
 			perf_event_disable(perf->single_event);
+			damon_perf_unbind_backend(event, perf->single_cpu);
 			perf_event_release_kernel(perf->single_event);
 			perf->single_event = NULL;
+			damon_perf_aux_free(event);
 		} else {
 			/*
 			 * cpuhp_state_remove_instance() disables+releases each
