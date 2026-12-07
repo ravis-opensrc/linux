@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright(c) 2020 Intel Corporation. */
 #include <linux/io-64-nonatomic-lo-hi.h>
+#include <linux/bitfield.h>
 #include <linux/device.h>
 #include <linux/slab.h>
 #include <linux/pci.h>
@@ -417,10 +418,31 @@ EXPORT_SYMBOL_NS_GPL(cxl_map_pmu_regs, "CXL");
 int cxl_map_hmu_regs(struct cxl_register_map *map, struct cxl_hmu_regs *regs)
 {
 	struct device *dev = map->host;
-	resource_size_t phys_addr;
+	resource_size_t phys_addr, size;
+	void __iomem *common;
+	u64 cap0, cap1;
 
+	/*
+	 * map->max_size runs to the end of the BAR, which other register
+	 * blocks (a CPMU, say) can share.  The CHMU block is the common
+	 * capability registers plus its instances: CXL r3.2 Section 8.2.8.1.
+	 */
 	phys_addr = map->resource;
-	regs->hmu = devm_cxl_iomap_block(dev, phys_addr, map->max_size);
+	if (map->max_size < 0x10)
+		return -ENXIO;
+	common = ioremap(phys_addr, 0x10);
+	if (!common)
+		return -ENOMEM;
+	cap0 = readq(common);
+	cap1 = readq(common + 0x8);
+	iounmap(common);
+
+	size = 0x10 + FIELD_GET(GENMASK_ULL(15, 8), cap0) *
+		      FIELD_GET(GENMASK_ULL(15, 0), cap1);
+	if (size > map->max_size)
+		return -ENXIO;
+
+	regs->hmu = devm_cxl_iomap_block(dev, phys_addr, size);
 	if (!regs->hmu)
 		return -ENOMEM;
 
