@@ -162,4 +162,13 @@ config DAMON_PERF_SOURCE
 	  configured perf events and submits them to the DAMON report queue
 	  for use with physical-address monitoring probes.
 
+config DAMON_PERF_AUX
+	bool "AUX trace-buffer backends for DAMON perf producers"
+	depends on DAMON_PERF_SOURCE
+	help
+	  Supports PMUs that record accesses into a perf AUX trace buffer
+	  instead of delivering them through an overflow handler.  A backend
+	  claims its PMU, parses the records the PMU wrote on producer-owned
+	  per-CPU drain work, and submits them via damon_submit_report().
+
 endmenu

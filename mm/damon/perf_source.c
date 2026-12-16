@@ -14,6 +14,7 @@
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
+#include "aux_backend.h"
 #include "perf_source.h"
 
 static unsigned long dps_sample_addr(const struct perf_sample_data *data)
@@ -137,6 +138,47 @@ static void dps_drain_work_fn(struct work_struct *work)
 				      msecs_to_jiffies(DPS_DRAIN_INTERVAL_MS));
 }
 
+static int dps_bind_event(struct damon_perf_producer *p,
+			  const struct damon_perf_producer_cfg *cfg,
+			  int cpu, struct perf_event *e)
+{
+	int err;
+
+	if (has_aux(e)) {
+		err = damon_perf_aux_select(p, e);
+		if (err)
+			return err;
+		if (!p->aux_ops)
+			return -EOPNOTSUPP;
+		if (p->aux_ops->init) {
+			err = p->aux_ops->init(p, cpu, e);
+			if (err)
+				return err;
+		}
+		if (p->aux_work)
+			per_cpu_ptr(p->aux_work, cpu)->perf_event = e;
+		return 0;
+	}
+
+	if (e->pmu->capabilities & PERF_PMU_CAP_NO_INTERRUPT)
+		return -EOPNOTSUPP;
+	if (cfg->sample_phys_addr != 1)
+		return -EINVAL;
+	if (!cfg->freq && cfg->sample_period < DPS_MIN_SAMPLE_PERIOD)
+		return -EINVAL;
+	return 0;
+}
+
+static void dps_unbind_event(struct damon_perf_producer *p, int cpu)
+{
+	if (!p->aux_ops)
+		return;
+	if (p->aux_work)
+		per_cpu_ptr(p->aux_work, cpu)->perf_event = NULL;
+	if (p->aux_ops->cleanup)
+		p->aux_ops->cleanup(p, cpu);
+}
+
 static void dps_free_rings(struct damon_perf_producer *p)
 {
 	int cpu;
@@ -182,24 +224,28 @@ static void dps_release_events(struct damon_perf_producer *p)
 {
 	int cpu;
 
-	if (!p->events)
+	if (!p->events) {
+		damon_perf_aux_free(p);
 		return;
+	}
 	for_each_possible_cpu(cpu) {
 		struct perf_event *e = p->events[cpu];
 
 		if (!e)
 			continue;
 		perf_event_disable(e);
+		dps_unbind_event(p, cpu);
 		perf_event_release_kernel(e);
 		p->events[cpu] = NULL;
 	}
+	damon_perf_aux_free(p);
 	kfree(p->events);
 	p->events = NULL;
 }
 
 static int dps_validate_cfg(const struct damon_perf_producer_cfg *cfg)
 {
-	if (cfg->sample_phys_addr != 1 || cfg->freq > 1 ||
+	if (cfg->sample_phys_addr > 1 || cfg->freq > 1 ||
 	    cfg->precise_ip > 3 || cfg->exclude_kernel > 1 ||
 	    cfg->exclude_hv > 1 || cfg->single_instance > 1)
 		return -EINVAL;
@@ -207,7 +253,7 @@ static int dps_validate_cfg(const struct damon_perf_producer_cfg *cfg)
 		if (!cfg->sample_freq ||
 		    cfg->sample_freq > sysctl_perf_event_sample_rate)
 			return -EINVAL;
-	} else {
+	} else if (cfg->sample_period) {
 		if (cfg->sample_period < DPS_MIN_SAMPLE_PERIOD ||
 		    (cfg->sample_period & (1ULL << 63)))
 			return -EINVAL;
@@ -230,7 +276,9 @@ static void dps_init_attr(struct perf_event_attr *attr,
 	} else {
 		attr->sample_period = cfg->sample_period;
 	}
-	attr->sample_type = PERF_SAMPLE_PHYS_ADDR | PERF_SAMPLE_DATA_SRC;
+	attr->sample_type = PERF_SAMPLE_DATA_SRC;
+	if (cfg->sample_phys_addr)
+		attr->sample_type |= PERF_SAMPLE_PHYS_ADDR;
 	attr->precise_ip = cfg->precise_ip;
 	/*
 	 * Ensure wakeup_events >= 1 with watermark = 0 so Intel PEBS does not
@@ -288,16 +336,19 @@ int damon_perf_producer_arm(struct damon_perf_producer **prod,
 							     p);
 			if (IS_ERR(e)) {
 				err = PTR_ERR(e);
-			} else if (e->pmu->capabilities &
-				   PERF_PMU_CAP_NO_INTERRUPT) {
-				perf_event_release_kernel(e);
-				err = -EOPNOTSUPP;
 			} else {
-				p->single_cpu = (e->cpu >= 0 &&
-						 e->cpu < nr_cpu_ids) ?
-						e->cpu : cpu;
-				p->events[p->single_cpu] = e;
-				armed = 1;
+				int bind_cpu = (e->cpu >= 0 &&
+						e->cpu < nr_cpu_ids) ?
+					       e->cpu : cpu;
+
+				err = dps_bind_event(p, cfg, bind_cpu, e);
+				if (err) {
+					perf_event_release_kernel(e);
+				} else {
+					p->single_cpu = bind_cpu;
+					p->events[bind_cpu] = e;
+					armed = 1;
+				}
 			}
 		}
 	} else {
@@ -311,16 +362,16 @@ int damon_perf_producer_arm(struct damon_perf_producer **prod,
 				err = PTR_ERR(e);
 				break;
 			}
-			if (e->pmu->capabilities & PERF_PMU_CAP_NO_INTERRUPT) {
+			err = dps_bind_event(p, cfg, cpu, e);
+			if (err) {
 				perf_event_release_kernel(e);
-				err = -EOPNOTSUPP;
 				break;
 			}
 			p->events[cpu] = e;
 			armed++;
 		}
 	}
-	if (!err && armed)
+	if (!err && armed && !p->aux_ops)
 		err = dps_alloc_rings(p);
 	if (!err && armed) {
 		WRITE_ONCE(p->armed, true);
@@ -338,12 +389,16 @@ int damon_perf_producer_arm(struct damon_perf_producer **prod,
 		goto err_free_p;
 	}
 
-	schedule_delayed_work(&p->drain_work,
-			      msecs_to_jiffies(DPS_DRAIN_INTERVAL_MS));
+	if (p->aux_ops)
+		damon_perf_aux_start_drain(p);
+	else
+		schedule_delayed_work(&p->drain_work,
+				      msecs_to_jiffies(DPS_DRAIN_INTERVAL_MS));
 
 	*prod = p;
-	pr_debug("producer %llu armed on %d CPUs (type=%u config=0x%llx)\n",
-		 producer_id, armed, cfg->type, cfg->config);
+	pr_debug("producer %llu armed on %d CPUs (type=%u config=0x%llx%s%s)\n",
+		 producer_id, armed, cfg->type, cfg->config,
+		 p->aux_ops ? " aux=" : "", p->aux_ops ? p->aux_ops->name : "");
 	return 0;
 
 err_free_p:
@@ -360,6 +415,7 @@ void damon_perf_producer_disarm(struct damon_perf_producer **prod)
 		return;
 	*prod = NULL;
 	WRITE_ONCE(p->armed, false);
+	damon_perf_aux_stop_drain(p);
 	dps_release_events(p);
 	cancel_delayed_work_sync(&p->drain_work);
 	if (p->rings) {

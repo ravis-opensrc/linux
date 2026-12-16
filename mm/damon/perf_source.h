@@ -32,6 +32,17 @@ struct dps_ring {
 	unsigned long dropped;
 };
 
+struct damon_perf_backend_ops;
+struct damon_perf_producer;
+
+struct damon_aux_drain_work {
+	struct work_struct work;
+	struct damon_perf_producer *prod;
+	struct perf_event *perf_event;
+	int cpu;
+	unsigned long released;
+};
+
 struct damon_perf_producer {
 	u64 producer_id;
 	struct perf_event **events;
@@ -45,6 +56,12 @@ struct damon_perf_producer {
 	atomic_long_t submit_inval;
 	atomic_long_t no_addr;
 	atomic_long_t no_ring;
+	/* AUX backend state; aux_ops == NULL for overflow-handler PMUs. */
+	const struct damon_perf_backend_ops *aux_ops;
+	struct damon_aux_drain_work __percpu *aux_work;
+	struct delayed_work aux_poll_work;
+	void *aux_priv;
+	cpumask_t aux_cpumask;
 };
 
 #endif /* _DAMON_PERF_SOURCE_H */
