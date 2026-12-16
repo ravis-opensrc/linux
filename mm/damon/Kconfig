@@ -182,4 +182,13 @@ config DAMON_PERF_VAUX
 
 	  Say N on production systems.
 
+config DAMON_PERF_HOT_RECORD
+	bool "AUX backend for memory hotness units"
+	depends on DAMON_PERF_AUX && DAMON_PADDR
+	help
+	  Parses fixed-size hot unit records (struct perf_hot_record) that a
+	  memory hotness unit PMU, such as a CXL Hotness Monitoring Unit,
+	  writes into its perf AUX buffer, and submits each hot unit to DAMON
+	  as a hardware-sampled memory access report carrying its access count.
+
 endmenu
