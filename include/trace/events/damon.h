@@ -74,6 +74,32 @@ TRACE_EVENT(damos_esz,
 			__entry->esz)
 );
 
+TRACE_EVENT(damos_quota_goal,
+
+	TP_PROTO(unsigned int context_idx, unsigned int scheme_idx,
+		unsigned int goal_idx, unsigned long current_value),
+
+	TP_ARGS(context_idx, scheme_idx, goal_idx, current_value),
+
+	TP_STRUCT__entry(
+		__field(unsigned int, context_idx)
+		__field(unsigned int, scheme_idx)
+		__field(unsigned int, goal_idx)
+		__field(unsigned long, current_value)
+	),
+
+	TP_fast_assign(
+		__entry->context_idx = context_idx;
+		__entry->scheme_idx = scheme_idx;
+		__entry->goal_idx = goal_idx;
+		__entry->current_value = current_value;
+	),
+
+	TP_printk("ctx_idx=%u scheme_idx=%u goal_idx=%u current_value=%lu",
+			__entry->context_idx, __entry->scheme_idx,
+			__entry->goal_idx, __entry->current_value)
+);
+
 TRACE_EVENT_CONDITION(damos_before_apply,
 
 	TP_PROTO(unsigned int context_idx, unsigned int scheme_idx,
