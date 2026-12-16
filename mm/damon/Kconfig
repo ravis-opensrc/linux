@@ -171,4 +171,15 @@ config DAMON_PERF_AUX
 	  claims its PMU, parses the records the PMU wrote on producer-owned
 	  per-CPU drain work, and submits them via damon_submit_report().
 
+config DAMON_PERF_VAUX
+	bool "Virtual AUX source for DAMON"
+	depends on DAMON_PERF_AUX && DEBUG_FS
+	help
+	  Registers a software PMU that writes physical address records into
+	  a perf AUX buffer, together with the DAMON backend that parses them.
+	  This exercises the AUX report path on systems without AUX-capable
+	  sampling hardware.
+
+	  Say N on production systems.
+
 endmenu
