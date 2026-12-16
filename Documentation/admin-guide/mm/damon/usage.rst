@@ -1077,8 +1077,9 @@ Tracepoints for Monitoring Results
 Users can get the monitoring results via the :ref:`tried_regions
 <sysfs_schemes_tried_regions>`.  The interface is useful for getting a
 snapshot, but it could be inefficient for fully recording all the monitoring
-results.  For the purpose, two trace points, namely ``damon:damon_aggregated``
-and ``damon:damos_before_apply``, are provided.  ``damon:damon_aggregated``
+results.  For the purpose, trace points such as
+``damon:damon_aggregated`` and ``damon:damos_before_apply`` are
+provided.  ``damon:damon_aggregated``
 provides the whole monitoring results, while ``damon:damos_before_apply``
 provides the monitoring results for regions that each DAMON-based Operation
 Scheme (:ref:`DAMOS <damon_design_damos>`) is gonna be applied.  Hence,
@@ -1091,9 +1092,7 @@ While the monitoring is turned on, you could record the tracepoint events and
 show results using tracepoint supporting tools like ``perf``.  For example::
 
     # echo on > kdamonds/0/state
-    # perf record -e damon:damon_aggregated &
-    # sleep 5
-    # kill -9 $(pidof perf)
+    # perf record -a -e damon:damon_aggregated -- sleep 5
     # echo off > kdamonds/0/state
     # perf script
     kdamond.0 46568 [027] 79357.842179: damon:damon_aggregated: target_id=0 nr_regions=11 122509119488-135708762112: 0 864
@@ -1123,3 +1122,31 @@ fields are as usual.  It shows the index of the DAMON context (``ctx_idx=X``)
 of the scheme in the list of the contexts of the context's kdamond, the index
 of the scheme (``scheme_idx=X``) in the list of the schemes of the context, in
 addition to the output of ``damon_aggregated`` tracepoint.
+
+Another tracepoint, ``damon:damos_quota_goal``, reports quota
+goal evaluation for schemes with automatic quota tuning
+goals. It is emitted once per goal each time the scheme's
+quota score is evaluated, for example::
+
+    # perf record -a -e damon:damos_quota_goal -- sleep 5
+    # perf script
+    kdamond.0 46568 [027] 79357.842179: damon:damos_quota_goal: ctx_idx=0 scheme_idx=0 goal_idx=0 current_value=5731
+    [...]
+
+``ctx_idx`` is the index of the DAMON context (currently
+always 0), ``scheme_idx`` is the index of the scheme in the
+context, and ``goal_idx`` is the index of the goal in the
+scheme, matching the ``goals/<G>`` sysfs directory the goal
+was configured through. ``current_value`` is the goal's
+current value as used for the score, after complement
+handling, in the units of the goal's metric: basis points
+for the ``*_bp`` metrics, microseconds for
+``some_mem_psi_us``, and the user-supplied unit for
+``user_input``. Comparing ``current_value`` with the
+goal's configured ``target_value`` over time shows how
+close the goal is to its target and whether a runtime
+change to the goal has settled, which the effective quota
+alone does not show. In particular, the live current value
+of a DAMON-measured metric such as ``node_eligible_mem_bp``
+is not read back through sysfs; ``goals/<G>/current_value``
+only stages ``user_input`` values.
