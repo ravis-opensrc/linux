@@ -774,8 +774,10 @@ auto-tuning mechanism tries to make ``current_value`` of ``complement``-ed
   (1/10,000).
 - ``inactive_mem_bp``: Inactive to active + inactive (LRU) memory size ratio in
   bp (1/10,000).
-- ``node_eligible_mem_bp``: Scheme target access pattern-eligible memory ratio
-  of a node in bp (1/10,000).
+- ``node_eligible_mem_bp``: Ratio of scheme-eligible memory on the specified
+  node to scheme-eligible memory on all nodes, in bp (1/10,000).
+  Eligibility follows the access pattern and core filters other than
+  ``addr`` and ``target``. Operations-layer filters are excluded.
 - ``hugepage_mem_bp``: Total huge page to total used memory ratio in bp
   (1/10,000).
 
