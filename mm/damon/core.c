@@ -2684,12 +2684,14 @@ void damon_report_page_fault(struct vm_fault *vmf, bool huge_pmd)
  * struct damon_report_queue - &struct damon_report queue.
  *
  * @lock:	Represent if this queue is being used by someone.
+ * @drops:	Number of submissions rejected because the queue was busy.
  * @tail:	Tail of the queue.
  * @size:	Size of the queue.
  * @reports:	Array of &struct damon_report.
  */
 struct damon_report_queue {
 	atomic_t lock;
+	atomic_long_t drops;
 	atomic_t tail;
 	unsigned int size;
 	struct damon_report *reports;
@@ -2715,8 +2717,10 @@ int damon_submit_report(struct damon_report *report)
 	queue = &damon_report_queue;
 	report->jiffies = jiffies;
 	lock_old_val = atomic_cmpxchg(&queue->lock, 0, 1);
-	if (lock_old_val)
+	if (lock_old_val) {
+		atomic_long_inc(&queue->drops);
 		return -EBUSY;
+	}
 
 	tail = atomic_fetch_inc(&queue->tail) % queue->size;
 	dst_report = &queue->reports[tail];
@@ -2728,6 +2732,16 @@ int damon_submit_report(struct damon_report *report)
 	/* cmpxchg is known to be faster than xchg */
 	atomic_cmpxchg(&queue->lock, 1, 0);
 	return 0;
+}
+
+/**
+ * damon_report_drops_count() - Read the number of busy report submissions.
+ *
+ * Return: Number of submissions rejected with -EBUSY since boot.
+ */
+unsigned long damon_report_drops_count(void)
+{
+	return (unsigned long)atomic_long_read(&damon_report_queue.drops);
 }
 
 /**
