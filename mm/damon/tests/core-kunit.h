@@ -2568,6 +2568,12 @@ static void damon_test_report_queue(struct kunit *test)
 	unsigned long first_at, last_at;
 	unsigned int i;
 
+	/* Uninitialized queue: submission fails, lookup is false. */
+	KUNIT_EXPECT_EQ(test, damon_submit_report_to(&queue, &report),
+			-EINVAL);
+	KUNIT_EXPECT_FALSE(test, damon_report_exist_in(&queue, report.type,
+			&first, 0));
+
 	queue.reports = kunit_kzalloc(test,
 			4 * sizeof(*queue.reports), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, queue.reports);
