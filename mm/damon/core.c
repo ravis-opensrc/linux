@@ -2710,21 +2710,36 @@ int damon_submit_report(struct damon_report *report)
 	struct damon_report_queue *queue;
 	struct damon_report *dst_report;
 	int lock_old_val;
-	unsigned int tail;
+	unsigned int slot, next_tail, size;
 
 	queue = &damon_report_queue;
-	report->jiffies = jiffies;
+	/* Acquire the initialized report slots published by damon_init(). */
+	size = smp_load_acquire(&queue->size);
+	if (!size)
+		return -EINVAL;
+
 	lock_old_val = atomic_cmpxchg(&queue->lock, 0, 1);
 	if (lock_old_val)
 		return -EBUSY;
 
-	tail = atomic_fetch_inc(&queue->tail) % queue->size;
-	dst_report = &queue->reports[tail];
+	/*
+	 * Stamp jiffies inside the serialized section so timestamps follow
+	 * publication order, and publish tail only after the slot is complete.
+	 */
+	report->jiffies = jiffies;
+	slot = (unsigned int)atomic_read(&queue->tail);
+	if (slot >= size)
+		slot = 0;
+	next_tail = slot + 1;
+	if (next_tail >= size)
+		next_tail = 0;
+	dst_report = &queue->reports[slot];
 	raw_write_seqcount_begin(&dst_report->seq);
 	dst_report->type = report->type;
 	dst_report->addr_range = report->addr_range;
 	dst_report->jiffies = report->jiffies;
 	raw_write_seqcount_end(&dst_report->seq);
+	atomic_set_release(&queue->tail, (int)next_tail);
 	/* cmpxchg is known to be faster than xchg */
 	atomic_cmpxchg(&queue->lock, 1, 0);
 	return 0;
@@ -2743,32 +2758,42 @@ bool damon_report_exist(enum damon_report_type report_type,
 		struct damon_addr_range *addr_range, unsigned long jiffies_old)
 {
 	struct damon_report_queue *queue;
-	unsigned int idx, nr_read, seq;
-	struct damon_report *report;
+	unsigned int idx, nr_read, seq, size;
 	bool found = false;
 
 	queue = &damon_report_queue;
-	idx = atomic_read(&queue->tail) % queue->size;
-	for (nr_read = 0; nr_read < queue->size; nr_read++) {
+	/* Pair with the release store publishing the slots in damon_init(). */
+	size = smp_load_acquire(&queue->size);
+	if (!size)
+		return false;
+
+	idx = (unsigned int)atomic_read_acquire(&queue->tail) % size;
+	for (nr_read = 0; nr_read < size; nr_read++) {
+		enum damon_report_type r_type;
+		struct damon_addr_range r_range;
+		unsigned long r_jiffies;
+
 		if (idx)
 			idx--;
 		else
-			idx = queue->size - 1;
+			idx = size - 1;
 
 		if (!raw_seqcount_try_begin(&queue->reports[idx].seq, seq))
 			continue;
-		report = &queue->reports[idx];
+		r_type = queue->reports[idx].type;
+		r_range = queue->reports[idx].addr_range;
+		r_jiffies = queue->reports[idx].jiffies;
 		if (read_seqcount_retry(&queue->reports[idx].seq, seq))
 			continue;
 
-		if (report->type == DAMON_REPORT_TYPE_NONE)
+		if (r_type == DAMON_REPORT_TYPE_NONE)
 			continue;
-		if (time_before(report->jiffies, jiffies_old))
+		if (time_before(r_jiffies, jiffies_old))
 			break;
-		if (report->type != report_type)
+		if (r_type != report_type)
 			continue;
-		if (addr_range->end <= report->addr_range.start ||
-				report->addr_range.end <= addr_range->start)
+		if (addr_range->end <= r_range.start ||
+		    r_range.end <= addr_range->start)
 			continue;
 		found = true;
 		break;
@@ -4950,6 +4975,7 @@ bool damon_initialized(void)
 
 static int __init damon_init(void)
 {
+	const unsigned int nr_slots = 1000;
 	int i;
 
 	damon_region_cache = KMEM_CACHE(damon_region, 0);
@@ -4958,19 +4984,17 @@ static int __init damon_init(void)
 		return -ENOMEM;
 	}
 
-	damon_report_queue.size = 1000;
-	damon_report_queue.reports = kmalloc_objs(*damon_report_queue.reports,
-			1000, GFP_KERNEL);
+	damon_report_queue.reports = kzalloc_objs(struct damon_report, nr_slots);
 	if (!damon_report_queue.reports) {
 		pr_err("report queue alloc fail\n");
 		kmem_cache_destroy(damon_region_cache);
 		damon_region_cache = NULL;
 		return -ENOMEM;
 	}
-	for (i = 0; i < 1000; i++) {
-		damon_report_queue.reports[i].type = DAMON_REPORT_TYPE_NONE;
+	for (i = 0; i < nr_slots; i++)
 		seqcount_init(&damon_report_queue.reports[i].seq);
-	}
+	/* Make the initialized slots visible before readers use the queue. */
+	smp_store_release(&damon_report_queue.size, nr_slots);
 
 	return 0;
 }
