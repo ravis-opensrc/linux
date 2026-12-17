@@ -2714,6 +2714,9 @@ int damon_submit_report(struct damon_report *report)
 	int lock_old_val;
 	unsigned int tail;
 
+	if (report->addr_range.end <= report->addr_range.start)
+		return -EINVAL;
+
 	queue = &damon_report_queue;
 	report->jiffies = jiffies;
 	lock_old_val = atomic_cmpxchg(&queue->lock, 0, 1);
