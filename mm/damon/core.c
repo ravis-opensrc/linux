@@ -2704,25 +2704,34 @@ static int damon_report_queue_submit(struct damon_report_queue *queue,
 {
 	struct damon_report *dst_report;
 	int lock_old_val;
-	unsigned int tail;
+	unsigned int slot, next_tail;
 
-	if (report->addr_range.end <= report->addr_range.start)
+	if (!queue->size || report->addr_range.end <= report->addr_range.start)
 		return -EINVAL;
-
-	report->jiffies = jiffies;
 	lock_old_val = atomic_cmpxchg(&queue->lock, 0, 1);
 	if (lock_old_val) {
 		atomic_long_inc(&queue->drops);
 		return -EBUSY;
 	}
 
-	tail = atomic_fetch_inc(&queue->tail) % queue->size;
-	dst_report = &queue->reports[tail];
+	/*
+	 * Stamp jiffies inside the serialized section so timestamps follow
+	 * publication order, and publish tail only after the slot is complete.
+	 */
+	report->jiffies = jiffies;
+	slot = (unsigned int)atomic_read(&queue->tail);
+	if (slot >= queue->size)
+		slot = 0;
+	next_tail = slot + 1;
+	if (next_tail >= queue->size)
+		next_tail = 0;
+	dst_report = &queue->reports[slot];
 	raw_write_seqcount_begin(&dst_report->seq);
 	dst_report->type = report->type;
 	dst_report->addr_range = report->addr_range;
 	dst_report->jiffies = report->jiffies;
 	raw_write_seqcount_end(&dst_report->seq);
+	atomic_set_release(&queue->tail, (int)next_tail);
 	/* cmpxchg is known to be faster than xchg */
 	atomic_cmpxchg(&queue->lock, 1, 0);
 	return 0;
@@ -2757,11 +2766,17 @@ static bool damon_report_queue_exist(struct damon_report_queue *queue,
 				     unsigned long jiffies_old)
 {
 	unsigned int idx, nr_read, seq;
-	struct damon_report *report;
 	bool found = false;
 
-	idx = atomic_read(&queue->tail) % queue->size;
+	if (!queue->size)
+		return false;
+
+	idx = (unsigned int)atomic_read_acquire(&queue->tail) % queue->size;
 	for (nr_read = 0; nr_read < queue->size; nr_read++) {
+		enum damon_report_type r_type;
+		struct damon_addr_range r_range;
+		unsigned long r_jiffies;
+
 		if (idx)
 			idx--;
 		else
@@ -2769,18 +2784,20 @@ static bool damon_report_queue_exist(struct damon_report_queue *queue,
 
 		if (!raw_seqcount_try_begin(&queue->reports[idx].seq, seq))
 			continue;
-		report = &queue->reports[idx];
+		r_type = queue->reports[idx].type;
+		r_range = queue->reports[idx].addr_range;
+		r_jiffies = queue->reports[idx].jiffies;
 		if (read_seqcount_retry(&queue->reports[idx].seq, seq))
 			continue;
 
-		if (report->type == DAMON_REPORT_TYPE_NONE)
+		if (r_type == DAMON_REPORT_TYPE_NONE)
 			continue;
-		if (time_before(report->jiffies, jiffies_old))
+		if (time_before(r_jiffies, jiffies_old))
 			break;
-		if (report->type != report_type)
+		if (r_type != report_type)
 			continue;
-		if (addr_range->end <= report->addr_range.start ||
-				report->addr_range.end <= addr_range->start)
+		if (addr_range->end <= r_range.start ||
+				r_range.end <= addr_range->start)
 			continue;
 		found = true;
 		break;
