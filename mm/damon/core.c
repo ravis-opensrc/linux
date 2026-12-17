@@ -2699,17 +2699,9 @@ struct damon_report_queue {
 
 static struct damon_report_queue damon_report_queue;
 
-/**
- * damon_submit_report() - Enqueue a given report to DAMON internal buffer.
- * @report:	The report to enqueue.
- *
- * This function can be called from any context including the NMI context.
- *
- * Return: 0 on success, negative error code otherwise.
- */
-int damon_submit_report(struct damon_report *report)
+static int damon_report_queue_submit(struct damon_report_queue *queue,
+				     struct damon_report *report)
 {
-	struct damon_report_queue *queue;
 	struct damon_report *dst_report;
 	int lock_old_val;
 	unsigned int tail;
@@ -2717,7 +2709,6 @@ int damon_submit_report(struct damon_report *report)
 	if (report->addr_range.end <= report->addr_range.start)
 		return -EINVAL;
 
-	queue = &damon_report_queue;
 	report->jiffies = jiffies;
 	lock_old_val = atomic_cmpxchg(&queue->lock, 0, 1);
 	if (lock_old_val) {
@@ -2738,6 +2729,19 @@ int damon_submit_report(struct damon_report *report)
 }
 
 /**
+ * damon_submit_report() - Enqueue a given report to DAMON internal buffer.
+ * @report:	The report to enqueue.
+ *
+ * This function can be called from any context including the NMI context.
+ *
+ * Return: 0 on success, negative error code otherwise.
+ */
+int damon_submit_report(struct damon_report *report)
+{
+	return damon_report_queue_submit(&damon_report_queue, report);
+}
+
+/**
  * damon_report_drops_count() - Read the number of busy report submissions.
  *
  * Return: Number of submissions rejected with -EBUSY since boot.
@@ -2747,24 +2751,15 @@ unsigned long damon_report_drops_count(void)
 	return (unsigned long)atomic_long_read(&damon_report_queue.drops);
 }
 
-/**
- * damon_report_exist() - Find if a report of a given condition exists.
- *
- * @report_type:	Type of the report.
- * @addr_range:		Address range of the report.
- * @jiffies_old:	Oldest jiffies to find the report for.
- *
- * Returns true if the report is found, false otherwise.
- */
-bool damon_report_exist(enum damon_report_type report_type,
-		struct damon_addr_range *addr_range, unsigned long jiffies_old)
+static bool damon_report_queue_exist(struct damon_report_queue *queue,
+				     enum damon_report_type report_type,
+				     struct damon_addr_range *addr_range,
+				     unsigned long jiffies_old)
 {
-	struct damon_report_queue *queue;
 	unsigned int idx, nr_read, seq;
 	struct damon_report *report;
 	bool found = false;
 
-	queue = &damon_report_queue;
 	idx = atomic_read(&queue->tail) % queue->size;
 	for (nr_read = 0; nr_read < queue->size; nr_read++) {
 		if (idx)
@@ -2791,6 +2786,23 @@ bool damon_report_exist(enum damon_report_type report_type,
 		break;
 	}
 	return found;
+}
+
+/**
+ * damon_report_exist() - Find if a report of a given condition exists.
+ *
+ * @report_type:	Type of the report.
+ * @addr_range:		Address range of the report.
+ * @jiffies_old:	Oldest jiffies to find the report for.
+ *
+ * Returns true if the report is found, false otherwise.
+ */
+bool damon_report_exist(enum damon_report_type report_type,
+			struct damon_addr_range *addr_range,
+			unsigned long jiffies_old)
+{
+	return damon_report_queue_exist(&damon_report_queue, report_type,
+			addr_range, jiffies_old);
 }
 
 /*
