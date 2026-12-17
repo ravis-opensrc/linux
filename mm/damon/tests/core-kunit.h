@@ -2656,6 +2656,78 @@ static void damon_test_phys_addr_over_4g(struct kunit *test)
 #endif
 }
 
+static void damon_test_report_reject_ranges(struct kunit *test)
+{
+	struct damon_report report = {
+		.type = DAMON_REPORT_TYPE_USER_REPORT,
+		.addr_range = { .start = 2, .end = 2 },
+		.jiffies = 123,
+	};
+
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&report), -EINVAL);
+	report.addr_range.end = 1;
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&report), -EINVAL);
+	KUNIT_EXPECT_EQ(test, report.jiffies, 123UL);
+}
+
+static void damon_test_report_queue(struct kunit *test)
+{
+	struct damon_report reports[4] = {};
+	struct damon_report_queue queue = {
+		.lock = ATOMIC_INIT(0),
+		.drops = ATOMIC_LONG_INIT(0),
+		.tail = ATOMIC_INIT(0),
+		.size = ARRAY_SIZE(reports),
+		.reports = reports,
+	};
+	struct damon_report report = {
+		.type = DAMON_REPORT_TYPE_USER_REPORT,
+		.addr_range = { .start = 0, .end = 1 },
+	};
+	struct damon_addr_range first = report.addr_range;
+	unsigned long first_jiffies, last_jiffies;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(reports); i++)
+		seqcount_init(&reports[i].seq);
+
+	KUNIT_ASSERT_EQ(test, damon_report_queue_submit(&queue, &report), 0);
+	first_jiffies = report.jiffies;
+	KUNIT_EXPECT_TRUE(test,
+			  damon_report_queue_exist(&queue, report.type,
+						   &first, first_jiffies));
+	KUNIT_EXPECT_FALSE(test,
+			   damon_report_queue_exist(&queue, report.type,
+						    &first,
+						    first_jiffies + 1));
+	for (i = 0; i < queue.size; i++) {
+		report.addr_range.start = 10 + i;
+		report.addr_range.end = 11 + i;
+		KUNIT_ASSERT_EQ(test,
+				damon_report_queue_submit(&queue, &report), 0);
+	}
+	last_jiffies = report.jiffies;
+	KUNIT_EXPECT_FALSE(test,
+			   damon_report_queue_exist(&queue, report.type,
+						    &first, first_jiffies));
+	KUNIT_EXPECT_TRUE(test,
+			  damon_report_queue_exist(&queue, report.type,
+						   &report.addr_range,
+						   last_jiffies));
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&queue.drops), 0L);
+
+	/* A private queue models a held lock without disturbing producers. */
+	atomic_set(&queue.lock, 1);
+	KUNIT_EXPECT_EQ(test, damon_report_queue_submit(&queue, &report),
+			-EBUSY);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&queue.drops), 1L);
+	report.addr_range.end = report.addr_range.start;
+	KUNIT_EXPECT_EQ(test, damon_report_queue_submit(&queue, &report),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&queue.drops), 1L);
+	atomic_set(&queue.lock, 0);
+}
+
 static struct kunit_case damon_test_cases[] = {
 	KUNIT_CASE(damon_test_target),
 	KUNIT_CASE(damon_test_regions),
@@ -2707,6 +2779,8 @@ static struct kunit_case damon_test_cases[] = {
 	KUNIT_CASE(damon_test_call),
 	KUNIT_CASE(damon_test_phys_addr),
 	KUNIT_CASE(damon_test_phys_addr_over_4g),
+	KUNIT_CASE(damon_test_report_reject_ranges),
+	KUNIT_CASE(damon_test_report_queue),
 	{},
 };
 
