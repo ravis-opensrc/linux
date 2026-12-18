@@ -6,6 +6,7 @@
 #ifndef _DAMON_H_
 #define _DAMON_H_
 
+#include <linux/errno.h>
 #include <linux/math64.h>
 #include <linux/memcontrol.h>
 #include <linux/mutex.h>
@@ -500,6 +501,7 @@ struct damos_filter {
 };
 
 struct damon_ctx;
+struct damon_perf_producer;
 struct damos;
 
 /**
@@ -1278,6 +1280,88 @@ static inline unsigned long damon_sz_region(struct damon_region *r)
 	list_for_each_entry_safe(f, next, &(scheme)->ops_filters, list)
 
 #ifdef CONFIG_DAMON
+
+/*
+ * perf_event_attr snapshot for a producer.  sample_period is
+ * used when freq is 0, sample_freq when freq is 1, and
+ * single_instance opens one counter for a system-wide PMU.
+ */
+struct damon_perf_producer_cfg {
+	u32 type;
+	u64 config;
+	u64 config1;
+	u64 config2;
+	u64 sample_period;
+	u64 sample_freq;
+	u32 freq;
+	u32 precise_ip;
+	u32 wakeup_events;
+	u32 exclude_kernel;
+	u32 exclude_hv;
+	u32 single_instance;
+};
+
+/**
+ * struct damon_perf_producer_stats - Runtime counters for a perf producer.
+ * @submit_ok:		Reports accepted by damon_submit_report().
+ * @submit_busy:	Reports dropped on a busy report queue
+ *			(-EBUSY).
+ * @submit_inval:	Reports rejected with other errors.
+ * @no_addr:		Overflow samples with no physical address, a zero
+ *			physical address, or an address greater than
+ *			U64_MAX - PAGE_SIZE.
+ * @ring_dropped:	Samples dropped because a per-CPU ring was full or
+ *			its writer was busy with a nested overflow.
+ * @ring_hwm_max:	Peak per-CPU ring occupancy.
+ * @cpus_armed:		Attached perf events in inactive or
+ *			active state.
+ */
+struct damon_perf_producer_stats {
+	u64 submit_ok;
+	u64 submit_busy;
+	u64 submit_inval;
+	u64 no_addr;
+	u64 ring_dropped;
+	u64 ring_hwm_max;
+	int cpus_armed;
+};
+
+/*
+ * Callers serialize operations on a producer and keep it alive
+ * across get_stats().  Arm and disarm may sleep.  Release
+ * disarm needs no serialization: the perf_event child's parent
+ * reference and kernfs deactivation (draining in-progress
+ * accesses, blocking new ones) exclude racing accesses.
+ */
+#ifdef CONFIG_DAMON_PERF_SOURCE
+int damon_perf_producer_arm(struct damon_perf_producer **prod,
+			const struct damon_perf_producer_cfg *cfg,
+			u64 producer_id);
+void damon_perf_producer_disarm(struct damon_perf_producer **prod);
+int damon_perf_producer_get_stats(struct damon_perf_producer *prod,
+		struct damon_perf_producer_stats *stats);
+#else
+static inline int
+damon_perf_producer_arm(struct damon_perf_producer **prod,
+			const struct damon_perf_producer_cfg *cfg,
+			u64 producer_id)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void
+damon_perf_producer_disarm(struct damon_perf_producer **prod)
+{
+}
+
+static inline int
+damon_perf_producer_get_stats(struct damon_perf_producer *prod,
+		struct damon_perf_producer_stats *stats)
+{
+	memset(stats, 0, sizeof(*stats));
+	return 0;
+}
+#endif
 
 struct damon_prep *damon_new_prep(enum damon_prep_action action);
 void damon_add_prep(struct damon_probe *p, struct damon_prep *prep);

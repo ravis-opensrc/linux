@@ -153,4 +153,25 @@ config DAMON_ACMA
 	  min/max memory for the system and maximum memory pressure stall time
 	  ratio.
 
+config DAMON_PERF_SOURCE
+	bool "Perf hardware sample producer"
+	depends on DAMON && PERF_EVENTS
+	help
+	  This builds the perf-based hardware memory access sample producer
+	  for DAMON.  It collects physical memory access samples from
+	  configured perf events and submits them to the DAMON report queue
+	  for use with physical-address monitoring probes.
+
+config DAMON_PERF_SOURCE_KUNIT_TEST
+	bool "KUnit tests for DAMON perf sample producer" if !KUNIT_ALL_TESTS
+	depends on DAMON_PERF_SOURCE && KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  This builds the DAMON perf sample producer KUnit test suite.
+
+	  For more information on KUnit and unit tests in general, please refer
+	  to the KUnit documentation.
+
+	  If unsure, say N.
+
 endmenu
