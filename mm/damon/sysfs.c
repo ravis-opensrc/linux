@@ -3114,8 +3114,11 @@ struct damon_sysfs_producer {
 	struct kobject kobj;
 	enum damon_report_type report_type;
 	bool enabled;
+	u64 producer_id;
 	struct damon_addr_range addr_range;
 };
+
+static atomic64_t damon_sysfs_next_producer_id = ATOMIC64_INIT(0);
 
 static struct damon_sysfs_producer *damon_sysfs_producer_alloc(void)
 {
@@ -3125,7 +3128,19 @@ static struct damon_sysfs_producer *damon_sysfs_producer_alloc(void)
 	if (!producer)
 		return NULL;
 	producer->report_type = DAMON_REPORT_TYPE_USER_REPORT;
+	producer->producer_id =
+		atomic64_inc_return(&damon_sysfs_next_producer_id);
 	return producer;
+}
+
+static ssize_t producer_id_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	struct damon_sysfs_producer *producer = container_of(kobj,
+			struct damon_sysfs_producer, kobj);
+
+	return sysfs_emit(buf, "%llu\n",
+			(unsigned long long)producer->producer_id);
 }
 
 static ssize_t report_type_show(struct kobject *kobj,
@@ -3133,13 +3148,14 @@ static ssize_t report_type_show(struct kobject *kobj,
 {
 	struct damon_sysfs_producer *producer = container_of(kobj,
 			struct damon_sysfs_producer, kobj);
+	enum damon_report_type type = READ_ONCE(producer->report_type);
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(damon_sysfs_report_type_names); i++) {
 		const struct damon_sysfs_report_type_name *type_name;
 
 		type_name = &damon_sysfs_report_type_names[i];
-		if (type_name->type == producer->report_type)
+		if (type_name->type == type)
 			return sysfs_emit(buf, "%s\n", type_name->name);
 	}
 	return -EINVAL;
@@ -3153,16 +3169,19 @@ static ssize_t report_type_store(struct kobject *kobj,
 	ssize_t ret = -EINVAL;
 	int i;
 
+	if (!mutex_trylock(&damon_sysfs_lock))
+		return -EBUSY;
 	for (i = 0; i < ARRAY_SIZE(damon_sysfs_report_type_names); i++) {
 		const struct damon_sysfs_report_type_name *type_name;
 
 		type_name = &damon_sysfs_report_type_names[i];
 		if (sysfs_streq(buf, type_name->name)) {
-			producer->report_type = type_name->type;
+			WRITE_ONCE(producer->report_type, type_name->type);
 			ret = count;
 			break;
 		}
 	}
+	mutex_unlock(&damon_sysfs_lock);
 	return ret;
 }
 
@@ -3172,7 +3191,8 @@ static ssize_t producer_state_show(struct kobject *kobj,
 	struct damon_sysfs_producer *producer = container_of(kobj,
 			struct damon_sysfs_producer, kobj);
 
-	return sysfs_emit(buf, "%s\n", producer->enabled ? "on" : "off");
+	return sysfs_emit(buf, "%s\n",
+			READ_ONCE(producer->enabled) ? "on" : "off");
 }
 
 static ssize_t producer_state_store(struct kobject *kobj,
@@ -3181,27 +3201,32 @@ static ssize_t producer_state_store(struct kobject *kobj,
 	struct damon_sysfs_producer *producer = container_of(kobj,
 			struct damon_sysfs_producer, kobj);
 	struct damon_report report = {};
-	int err;
+	int err = 0;
+
+	if (!mutex_trylock(&damon_sysfs_lock))
+		return -EBUSY;
 
 	if (sysfs_streq(buf, "on")) {
-		producer->enabled = true;
+		WRITE_ONCE(producer->enabled, true);
 	} else if (sysfs_streq(buf, "off")) {
-		producer->enabled = false;
+		WRITE_ONCE(producer->enabled, false);
 	} else if (sysfs_streq(buf, "submit")) {
-		if (!producer->enabled)
-			return -EINVAL;
-		if (producer->report_type != DAMON_REPORT_TYPE_USER_REPORT)
-			return -EINVAL;
-		report.type = DAMON_REPORT_TYPE_USER_REPORT;
-		report.addr_range.start = producer->addr_range.start;
-		report.addr_range.end = producer->addr_range.end;
-		err = damon_submit_report(&report);
-		if (err)
-			return err;
+		if (!producer->enabled ||
+		producer->report_type != DAMON_REPORT_TYPE_USER_REPORT) {
+			err = -EINVAL;
+		} else {
+			report.type = DAMON_REPORT_TYPE_USER_REPORT;
+			report.producer_id = producer->producer_id;
+			report.addr_range.start = producer->addr_range.start;
+			report.addr_range.end = producer->addr_range.end;
+			err = damon_submit_report(&report);
+		}
 	} else {
-		return -EINVAL;
+		err = -EINVAL;
 	}
-	return count;
+
+	mutex_unlock(&damon_sysfs_lock);
+	return err ? err : count;
 }
 
 static ssize_t addr_start_show(struct kobject *kobj,
@@ -3209,8 +3234,13 @@ static ssize_t addr_start_show(struct kobject *kobj,
 {
 	struct damon_sysfs_producer *producer = container_of(kobj,
 			struct damon_sysfs_producer, kobj);
+	ssize_t len;
 
-	return sysfs_emit(buf, "%lu\n", producer->addr_range.start);
+	if (!mutex_trylock(&damon_sysfs_lock))
+		return -EBUSY;
+	len = sysfs_emit(buf, "%lu\n", producer->addr_range.start);
+	mutex_unlock(&damon_sysfs_lock);
+	return len;
 }
 
 static ssize_t addr_start_store(struct kobject *kobj,
@@ -3218,9 +3248,16 @@ static ssize_t addr_start_store(struct kobject *kobj,
 {
 	struct damon_sysfs_producer *producer = container_of(kobj,
 			struct damon_sysfs_producer, kobj);
-	int err = kstrtoul(buf, 0, &producer->addr_range.start);
+	unsigned long addr;
+	int err = kstrtoul(buf, 0, &addr);
 
-	return err ? err : count;
+	if (err)
+		return err;
+	if (!mutex_trylock(&damon_sysfs_lock))
+		return -EBUSY;
+	producer->addr_range.start = addr;
+	mutex_unlock(&damon_sysfs_lock);
+	return count;
 }
 
 static ssize_t addr_end_show(struct kobject *kobj,
@@ -3228,8 +3265,13 @@ static ssize_t addr_end_show(struct kobject *kobj,
 {
 	struct damon_sysfs_producer *producer = container_of(kobj,
 			struct damon_sysfs_producer, kobj);
+	ssize_t len;
 
-	return sysfs_emit(buf, "%lu\n", producer->addr_range.end);
+	if (!mutex_trylock(&damon_sysfs_lock))
+		return -EBUSY;
+	len = sysfs_emit(buf, "%lu\n", producer->addr_range.end);
+	mutex_unlock(&damon_sysfs_lock);
+	return len;
 }
 
 static ssize_t addr_end_store(struct kobject *kobj,
@@ -3237,9 +3279,16 @@ static ssize_t addr_end_store(struct kobject *kobj,
 {
 	struct damon_sysfs_producer *producer = container_of(kobj,
 			struct damon_sysfs_producer, kobj);
-	int err = kstrtoul(buf, 0, &producer->addr_range.end);
+	unsigned long addr;
+	int err = kstrtoul(buf, 0, &addr);
 
-	return err ? err : count;
+	if (err)
+		return err;
+	if (!mutex_trylock(&damon_sysfs_lock))
+		return -EBUSY;
+	producer->addr_range.end = addr;
+	mutex_unlock(&damon_sysfs_lock);
+	return count;
 }
 
 static void damon_sysfs_producer_release(struct kobject *kobj)
@@ -3249,6 +3298,8 @@ static void damon_sysfs_producer_release(struct kobject *kobj)
 	kfree(producer);
 }
 
+static struct kobj_attribute damon_sysfs_producer_id_attr =
+		__ATTR_RO_MODE(producer_id, 0400);
 static struct kobj_attribute damon_sysfs_producer_report_type_attr =
 		__ATTR_RW_MODE(report_type, 0600);
 static struct kobj_attribute damon_sysfs_producer_producer_state_type_attr =
@@ -3259,6 +3310,7 @@ static struct kobj_attribute damon_sysfs_producer_addr_end_type_attr =
 		__ATTR_RW_MODE(addr_end, 0600);
 
 static struct attribute *damon_sysfs_producer_attrs[] = {
+	&damon_sysfs_producer_id_attr.attr,
 	&damon_sysfs_producer_report_type_attr.attr,
 	&damon_sysfs_producer_producer_state_type_attr.attr,
 	&damon_sysfs_producer_addr_start_type_attr.attr,

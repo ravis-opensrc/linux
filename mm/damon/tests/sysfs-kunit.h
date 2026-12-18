@@ -103,8 +103,39 @@ static void damon_sysfs_test_add_targets(struct kunit *test)
 	kfree(sysfs_target);
 }
 
+static void damon_sysfs_test_producer_id(struct kunit *test)
+{
+	struct damon_sysfs_producer *p1, *p2;
+	/* sysfs_emit() requires a page-aligned buffer. */
+	char *buf = (char *)__get_free_page(GFP_KERNEL);
+	u64 shown = 0;
+
+	if (!buf)
+		kunit_skip(test, "buf alloc fail");
+	p1 = damon_sysfs_producer_alloc();
+	p2 = damon_sysfs_producer_alloc();
+	if (!p1 || !p2) {
+		kfree(p1);
+		kfree(p2);
+		free_page((unsigned long)buf);
+		kunit_skip(test, "producer alloc fail");
+	}
+
+	/* Sequentially allocated IDs are non-zero and increasing. */
+	KUNIT_EXPECT_GT(test, p1->producer_id, 0ULL);
+	KUNIT_EXPECT_GT(test, p2->producer_id, p1->producer_id);
+	KUNIT_EXPECT_GT(test, producer_id_show(&p2->kobj, NULL, buf), 0);
+	KUNIT_EXPECT_EQ(test, kstrtou64(buf, 0, &shown), 0);
+	KUNIT_EXPECT_EQ(test, shown, p2->producer_id);
+
+	kfree(p1);
+	kfree(p2);
+	free_page((unsigned long)buf);
+}
+
 static struct kunit_case damon_sysfs_test_cases[] = {
 	KUNIT_CASE(damon_sysfs_test_add_targets),
+	KUNIT_CASE(damon_sysfs_test_producer_id),
 	{},
 };
 

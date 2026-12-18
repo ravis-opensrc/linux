@@ -717,17 +717,36 @@ Description:	Writing a number 'N' to this file creates the number of
 		directories for controlling each DAMON report producers
 		named '0' to 'N-1' under the 'producers/' directory.
 
+What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/producer_id
+Date:		Dec 2026
+Contact:	SJ Park <sj@kernel.org>
+Description:	Read-only monotonic non-zero identifier assigned to this
+		producer directory instance.  Never reused when directories
+		are recreated.
+
 What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/report_type
 Date:		Nov 2026
 Contact:	SJ Park <sj@kernel.org>
 Description:	Writing to and reading from this file sets and gets the type of
 		the reports the producer will generate and submit.
+		Writes can return -EBUSY on damon_sysfs_lock
+		contention; they do not wait for the lock.
 
 What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/producer_state
 Date:		Nov 2026
 Contact:	SJ Park <sj@kernel.org>
 Description:	A file for requesting actions including enablement and
-		disablement of the producer.  Refer to
+		disablement of the producer, plus 'submit' for
+		'user_report'.  Writing 'submit' submits one
+		'user_report' report with the staged
+		addr_start/addr_end range.  It returns -EINVAL when
+		the producer is off or its report_type is not
+		'user_report', and -EBUSY when the report queue lock
+		is contended; the report is not queued in either
+		case and the write is not retried.  Unknown actions
+		return -EINVAL.  Writes can also return -EBUSY on
+		damon_sysfs_lock contention; they do not wait for the
+		lock.  Refer to
 		Documentation/admin-guide/mm/damon/usage.rst for more details.
 
 What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/addr_start
@@ -736,7 +755,17 @@ Contact:	SJ Park <sj@kernel.org>
 Description:	Writing an integer to and reading from this file sets and gets
 		the start address of the report to manually generate and
 		submit, depending on the type of the report producer.  Note
-		that the start address is inclusive.
+		that the start address is inclusive. Reads and writes are
+		serialized with report submission and can return -EBUSY on
+		lock contention. Updating the two address files is not an
+		atomic operation; users must coordinate multi-file updates
+		with submitters to avoid reporting an intermediate range.
+		The range is not validated: empty (addr_start ==
+		addr_end) and inverted (addr_start > addr_end) ranges
+		are accepted and submitted as-is.  Matching behaviour
+		for such ranges is undefined; with current probe
+		checks they match nothing, so do not submit them
+		expecting a match.
 
 What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/addr_end
 Date:		Nov 2026
@@ -744,4 +773,5 @@ Contact:	SJ Park <sj@kernel.org>
 Description:	Writing an integer to and reading from this file sets and gets
 		the end address of the report to manually generate and submit,
 		depending on the type of the report producer.  Note that the
-		end address is exclusive.
+		end address is exclusive. Serialization and multi-file update
+		rules are the same as for addr_start.
