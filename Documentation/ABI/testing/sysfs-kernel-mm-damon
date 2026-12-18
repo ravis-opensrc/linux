@@ -729,7 +729,10 @@ Date:		Nov 2026
 Contact:	SJ Park <sj@kernel.org>
 Description:	Writing a number 'N' to this file creates the number of
 		directories for controlling each DAMON report producers
-		named '0' to 'N-1' under the 'producers/' directory.
+		named '0' to 'N-1' under the 'producers/' directory.  Writes
+		return -EBUSY while any hardware sample producer is armed
+		or on damon_sysfs_lock contention; they do not wait for
+		the lock.
 
 What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/producer_id
 Date:		Dec 2026
@@ -742,13 +745,23 @@ What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/report_type
 Date:		Nov 2026
 Contact:	SJ Park <sj@kernel.org>
 Description:	Writing to and reading from this file sets and gets the type of
-		the reports the producer will generate and submit.
+		the reports the producer will generate and submit ('user_report'
+		or 'hw_sample').  Writes return -EBUSY while the producer
+		is on or on damon_sysfs_lock contention; they do not wait
+		for the lock.
 
 What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/producer_state
 Date:		Nov 2026
 Contact:	SJ Park <sj@kernel.org>
-Description:	A file for requesting actions including enablement and
-		disablement of the producer.  Refer to
+Description:	A file for requesting actions including enablement ('on') and
+		disablement ('off') of the producer, plus 'submit' for
+		'user_report'.  For 'hw_sample', writing 'on' arms the staged
+		perf_event configuration (returning -EOPNOTSUPP when
+		CONFIG_DAMON_PERF_SOURCE is disabled) and 'off' disarms and
+		drains it. Writing 'on' to an already enabled 'hw_sample'
+		producer returns -EBUSY; for 'user_report', it succeeds.
+		Writes can also return -EBUSY on damon_sysfs_lock
+		contention; they do not wait for the lock.  Refer to
 		Documentation/admin-guide/mm/damon/usage.rst for more details.
 
 What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/perf_event/{type,config,config1,config2,sample_period_events,freq,sample_freq,precise_ip,wakeup_events,exclude_kernel,exclude_hv,single_instance}
@@ -788,13 +801,57 @@ Description:	Perf event attributes staged for an 'hw_sample' report
 		combination; semantic validation happens when the
 		producer is armed.
 
+		Arming validates freq, exclude_kernel, exclude_hv and
+		single_instance as 0 or 1, and precise_ip as 0 through 3.
+		With freq=0, sample_period_events must be at least 1000
+		and less than 2^63; it counts occurrences of the selected
+		event.  With freq=1, sample_freq must be nonzero and no
+		greater than /proc/sys/kernel/perf_event_max_sample_rate,
+		in samples per second.  The unused period or frequency
+		field is ignored.  The zero defaults therefore require a
+		valid period or frequency before arming.  Only the
+		page-fault events can be armed with type software.  PMU
+		and perf restrictions can reject otherwise valid staged
+		configurations.  Arming requires
+		CONFIG_DAMON_PERF_SOURCE; without it, arming returns
+		-EOPNOTSUPP.
+
+		Each sample requires a physical address.  Set
+		single_instance to 1 for one counter or 0 for per-CPU
+		counters.  A zero wakeup_events arms with
+		wakeup_events=1 and watermark=0; nonzero wakeup_events
+		requests that many samples per wakeup.  Per-CPU mode
+		opens events on the online CPUs supported by the selected
+		PMU, skipping CPUs that reject the event with -ENOENT,
+		-ENODEV or -EINVAL.  If no CPU accepts it, arming fails,
+		reporting -EINVAL if any CPU rejected it as invalid.  An
+		event that shares a PMU scope or is redirected to another
+		CPU cannot be armed in per-CPU mode: arming fails with
+		-EOPNOTSUPP and rolls back any events already opened, so
+		such events require single_instance=1.  Other arming
+		errors also roll back.  Single-instance mode opens an
+		event on the first CPU that accepts it and allocates
+		rings for all possible CPUs.  Newly onlined CPUs require
+		disarm and re-arm in per-CPU mode.
+
 What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/perf_event/stats/{submit_ok,submit_busy,submit_inval,no_addr,no_ring,ring_dropped,ring_hwm_max,cpus_armed}
 Date:		Dec 2026
 Contact:	SJ Park <sj@kernel.org>
-Description:	Read-only statistics for the producer's perf event.
-		Reads return zero while the producer is off, and can
-		return -EBUSY on damon_sysfs_lock contention; they do
-		not wait for the lock.
+Description:	Read-only statistics for the producer's perf event:
+		counts of successful, busy and invalid submissions,
+		samples without a usable physical address (no address, a
+		zero address, or an address greater than
+		U64_MAX - PAGE_SIZE) or without a ring, and entries
+		dropped because a ring was full or its writer was busy
+		with a nested overflow.  ring_hwm_max is the maximum
+		observed occupancy of any ring.  cpus_armed counts perf
+		events in inactive or active state.  These are live
+		statistics for the current armed instance: disarming
+		discards them, reads while off return zero, and
+		cumulative counts and the high water mark restart for
+		each arm.  Reads can return -EBUSY on
+		damon_sysfs_lock contention; they do not wait for the
+		lock.
 
 What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/addr_start
 Date:		Nov 2026
