@@ -81,7 +81,7 @@ comma (",").
     │ │ │ │ │ │ │ │ │ 0/prep_action
     │ │ │ │ │ │ │ │ │ ...
     │ │ │ │ │ │ │ │ filters/nr_filters
-    │ │ │ │ │ │ │ │ │ 0/type,matching,allow,path,min,max,filter_report_type
+    │ │ │ │ │ │ │ │ │ 0/type,matching,allow,path,min,max,filter_report_type,filter_producer_id
     │ │ │ │ │ │ │ │ │ ...
     │ │ │ │ │ │ │ ...
     │ │ │ │ │ :ref:`targets <sysfs_targets>`/nr_targets
@@ -123,7 +123,9 @@ comma (",").
     │ │ ...
     │ reports/
     │ │ :ref:`producers <damon_usage_sysfs_reports_producers>`/nr_producers
-    │ │ │ 0/report_type,producer_state,addr_start,addr_end
+    │ │ │ 0/report_type,producer_id,producer_state,addr_start,addr_end
+    │ │ │ │ perf_event/type,config,...
+    │ │ │ │ │ stats/submit_ok,no_addr,...
     │ │ │ ...
 
 .. _sysfs_root:
@@ -362,7 +364,10 @@ filter <sysfs_filters>`.
 
 When the filter ``type`` is ``report_made``, the :ref:`report
 <damon_design_attr_reporting>` type for the filtering should also be specified
-by writing the type name to ``filter_report_type`` file.
+by writing the type name to ``filter_report_type`` file. The
+``filter_producer_id`` file selects a particular report producer by its
+``producer_id`` for physical-address operations. The default
+value, zero, matches all producers of the selected report type.
 
 .. _sysfs_targets:
 
@@ -808,7 +813,8 @@ the last successfully written input.  Refer to the :ref:`design document
 shows ``on`` or ``off`` if the producer is enabled or disabled, respectively.
 Users can write below keywords for the producer to the file.
 
-- ``on``: Enable the producer.
+- ``on``: Enable the producer. An already enabled ``hw_sample`` producer
+  returns ``-EBUSY``; repeating ``on`` for ``user_report`` succeeds.
 - ``off``: Disable the producer.
 - ``submit``: Generate and submit a new ``user_report`` type report, if
   ``report_type`` is ``user_report``, and the producer is enabled.
@@ -818,7 +824,94 @@ type.  Those set the address range of memory to manually report .  Users can
 set the start and end address of the address range by writing the addresses to
 the files.  Note that it is open-end range (``[addr_start,addr_end)``) and
 therefore the end address is exclusive.  Reading the files shows the last
-successfully written input.
+successfully written input. Reads and writes are serialized with
+submission and can return ``-EBUSY`` on lock contention. The two address
+files are updated separately; users must coordinate multi-file updates with
+submitters to avoid reporting an intermediate range.
+
+Physical address sampling
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With ``CONFIG_DAMON_PERF_SOURCE``, a producer of type ``hw_sample``
+can supply page ranges to physical-address monitoring probes. Perf can
+supply a physical address directly or translate a sampled address.
+Samples without a usable physical address increment
+``perf_event/stats/no_addr``.
+
+``hw_sample`` names the report type, not necessarily a hardware event;
+the example below uses a software event.  For example, on a fresh
+setup, sample every 1009 minor page faults::
+
+    cd /sys/kernel/mm/damon/admin/reports/producers
+    echo 1 > nr_producers
+    cd 0
+    echo hw_sample > report_type
+    echo software > perf_event/type
+    echo minor-faults > perf_event/config
+    echo 1009 > perf_event/sample_period_events
+    echo on > producer_state
+
+Read ``perf_event/stats/submit_ok`` to count accepted samples. To select
+this producer, set a physical-address probe's ``report_made`` filter to
+``filter_report_type=hw_sample`` and write this producer's
+``producer_id`` value to ``filter_producer_id``. Zero selects all
+producers of that report type. Write ``off`` to ``producer_state`` before
+changing the configuration.
+
+``type`` accepts ``software``, ``hardware``, ``raw``, or a numeric perf
+event type. Set ``type`` before ``config``, because config names are
+interpreted using the currently staged type. Changing ``type`` does not
+reset other fields. Reads return supported names or decimal values.
+For a device PMU, read its type from
+``/sys/bus/event_source/devices/<pmu>/type``. For software events,
+``config`` accepts ``page-faults``, ``minor-faults``, and ``major-faults``.
+Other events take numeric encodings in ``config``, ``config1``, and
+``config2`` from the selected PMU's format. Sampling requires an event
+that supplies an address and supports overflow interrupts.
+
+``sample_period_events`` counts occurrences of the selected event.
+Alternatively, set ``freq`` to 1 and ``sample_freq`` to the requested
+frequency in samples per second. Per-CPU events use supported CPUs
+from the online mask at startup. Set ``single_instance`` to 1 to open
+one event on a supported CPU for a system-wide PMU.
+
+Arming requires either a period of at
+least 1000 and less than 2^63, or ``freq=1`` with a nonzero ``sample_freq``
+no greater than ``/proc/sys/kernel/perf_event_max_sample_rate``. Boolean
+fields accept 0 or 1 at arm time, and ``precise_ip`` accepts 0 through 3.
+PMU and perf restrictions also apply. Staging writes reject unknown names, values outside the field width,
+writes while on, and lock contention (``-EBUSY``); semantic ranges
+and PMU/perf restrictions fail at arm time.  All staged fields
+default to zero, except ``type`` zero reads back as ``hardware``;
+``config`` names are interpreted using the type staged at read time
+as well as write time. Zero ``wakeup_events`` uses one sample per wakeup.
+
+Statistics describe the current armed instance. Disarming discards them,
+reads while off return zero, and cumulative counts and high water marks
+restart for each arm. ``cpus_armed`` reflects the current live event count.
+
+Samples are not submitted from interrupt context. Overflow handlers
+queue physical addresses in 4096-entry per-CPU rings (at most 4095
+queued per CPU), and a delayed work item drains them into the report
+queue, rescheduled 20 ms after each drain completes, so a sample
+can become visible to probes tens of milliseconds after the access,
+or later under scheduling delay. The report timestamp is the drain
+(submission) time, not the access time. A ``report_made`` filter
+therefore matches for its sample interval after submission, which can
+include accesses that happened before the interval started, and a
+probe check that runs before the drain misses the sample entirely.
+
+The rings and the report queue also drop independently. A full per-CPU ring, or a nested overflow while the ring writer is
+busy, increments ``ring_dropped``; a report that loses the
+report queue lock increments ``submit_busy`` and is discarded; and
+the 1000-entry report queue overwrites its oldest reports, so at
+high sample rates a report can be evicted before any probe reads it.
+Compare ``submit_ok`` with probe hits before treating missing
+matches as missing accesses.  Other counters are ``submit_inval``
+(other submission errors), ``no_addr`` (no usable physical address),
+``no_ring`` (overflow on a CPU with no ring), ``ring_hwm_max``
+(peak ring occupancy, at most 4095), and ``cpus_armed`` (events in
+inactive or active state).
 
 .. _tracepoint:
 
