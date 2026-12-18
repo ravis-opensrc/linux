@@ -384,7 +384,9 @@ supported filter types.  Currently below filter types are supported.
   of a given size range.
 - ``active``: Same as that for DAMOS filters.
 - ``report_made``: Matches if a :ref:`report <damon_design_attr_reporting>` for
-  the memory is made in last sampling interval.
+  the memory is made in last sampling interval.  Only physical address
+  operations evaluate this filter; the sysfs interface rejects committing
+  it under other operations with ``-EINVAL``.
 
 If such probes are registered, DAMON executes the probes for each region's
 sampling memory when it does the access :ref:`sampling

@@ -81,7 +81,7 @@ comma (",").
     │ │ │ │ │ │ │ │ │ 0/prep_action
     │ │ │ │ │ │ │ │ │ ...
     │ │ │ │ │ │ │ │ filters/nr_filters
-    │ │ │ │ │ │ │ │ │ 0/type,matching,allow,path,min,max,filter_report_type
+    │ │ │ │ │ │ │ │ │ 0/type,matching,allow,path,min,max,filter_report_type,filter_producer_id
     │ │ │ │ │ │ │ │ │ ...
     │ │ │ │ │ │ │ ...
     │ │ │ │ │ :ref:`targets <sysfs_targets>`/nr_targets
@@ -123,7 +123,9 @@ comma (",").
     │ │ ...
     │ reports/
     │ │ :ref:`producers <damon_usage_sysfs_reports_producers>`/nr_producers
-    │ │ │ 0/report_type,producer_state,addr_start,addr_end
+    │ │ │ 0/report_type,producer_id,producer_state,addr_start,addr_end
+    │ │ │ │ perf_event/type,config,...
+    │ │ │ │ │ stats/submit_ok,no_addr,...
     │ │ │ ...
 
 .. _sysfs_root:
@@ -363,6 +365,26 @@ filter <sysfs_filters>`.
 When the filter ``type`` is ``report_made``, the :ref:`report
 <damon_design_attr_reporting>` type for the filtering should also be specified
 by writing the type name to ``filter_report_type`` file.
+
+``filter_producer_id`` also controls which producers' reports the
+filter matches. Setting it to zero matches reports from all producers
+of the selected report type. Setting it to a specific ``producer_id``
+matches only that producer's reports. Committing a ``report_made``
+filter without setting ``filter_report_type`` fails with ``-EINVAL``
+instead of silently never matching.
+
+The staged ``filter_report_type`` / ``filter_producer_id`` pair is
+not evaluated until the context is committed, so an actor that
+writes both files and then commits (or turns the kdamond on)
+applies the pair together. A commit by another actor between the
+two writes applies the intermediate pair, so coordinate multi-file
+updates with anyone who can commit the context.
+
+One filter holds one ``producer_id``, but two matching, ``allow``
+filters in one probe match reports from either producer. Separate
+probes match their producers independently. A probe records at most
+one hit for a region in each check, even if several reports or
+filters match.
 
 .. _sysfs_targets:
 
@@ -794,7 +816,7 @@ an integer ``N`` to the file creates the number of directories named ``0`` to
 ``N-1``.  Each number-named directory is for configuring each report producer
 and called "producer directory".
 
-reports/producers/<N>/
+reports/producers/<P>/
 ----------------------
 
 Files below exist in each producer directory.
@@ -808,7 +830,8 @@ the last successfully written input.  Refer to the :ref:`design document
 shows ``on`` or ``off`` if the producer is enabled or disabled, respectively.
 Users can write below keywords for the producer to the file.
 
-- ``on``: Enable the producer.
+- ``on``: Enable the producer. An already enabled ``hw_sample`` producer
+  returns ``-EBUSY``; repeating ``on`` for ``user_report`` succeeds.
 - ``off``: Disable the producer.
 - ``submit``: Generate and submit a new ``user_report`` type report, if
   ``report_type`` is ``user_report``, and the producer is enabled.
@@ -818,7 +841,233 @@ type.  Those set the address range of memory to manually report .  Users can
 set the start and end address of the address range by writing the addresses to
 the files.  Note that it is open-end range (``[addr_start,addr_end)``) and
 therefore the end address is exclusive.  Reading the files shows the last
-successfully written input.
+successfully written input. Reads and writes are serialized with
+submission and can return ``-EBUSY`` on lock contention. The two address
+files are updated separately; users must coordinate multi-file updates with
+submitters to avoid reporting an intermediate range.
+
+Physical address sampling
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With ``CONFIG_DAMON_PERF_SOURCE``, a producer of type ``hw_sample``
+can supply page ranges to physical-address monitoring probes.
+
+Perf can supply a physical address directly. It can also translate
+a sampled address. Samples without a usable physical address
+increment ``perf_event/stats/no_addr``.
+
+``hw_sample`` names the report type. It does not necessarily mean
+a hardware event. The example below uses a software event.
+
+On a fresh setup, sample every 1009 minor page faults on each
+covered CPU. ``single_instance`` defaults to 0, so this is
+per-CPU mode and the period applies to each CPU's counter.
+Run the example as root with ``set -e`` so a failed write
+stops it: ``/proc/iomem`` addresses are zeroed for other
+users. Set ``ram_end`` first, to the end of the physical
+address range to monitor, for example the end of the last
+System RAM range in ``/proc/iomem`` plus one::
+
+    set -e
+    ram_end=$(awk '/System RAM/ {split($1, a, "-"); end=a[2]} \
+        END {print "0x" end}' /proc/iomem)
+    ram_end=$((ram_end + 1))
+    [ "$ram_end" -gt 1 ] || { echo "run as root"; exit 1; }
+    cd /sys/kernel/mm/damon/admin/reports/producers
+    echo 1 > nr_producers
+    cd 0
+    echo hw_sample > report_type
+    echo software > perf_event/type
+    echo minor-faults > perf_event/config
+    echo 1009 > perf_event/sample_period_events
+    echo on > producer_state
+    producer_id=$(cat producer_id)
+    [ -n "$producer_id" ]
+
+Read ``perf_event/stats/submit_ok`` to count accepted samples.
+Write ``off`` to ``producer_state`` before changing the
+configuration.
+
+A physical-address probe matches these reports through a
+``report_made`` filter. Continuing the fresh setup, create a
+physical-address context with one target region, one probe
+and one filter, point the filter at only this producer's
+reports, and turn the kdamond on. Region addresses are
+physical byte addresses (``addr_unit`` defaults to 1)::
+
+    cd /sys/kernel/mm/damon/admin
+    echo 1 > kdamonds/nr_kdamonds
+    echo 1 > kdamonds/0/contexts/nr_contexts
+    echo paddr > kdamonds/0/contexts/0/operations
+    echo 25000 > kdamonds/0/contexts/0/monitoring_attrs/intervals/sample_us
+    targets=kdamonds/0/contexts/0/targets
+    echo 1 > $targets/nr_targets
+    echo 1 > $targets/0/regions/nr_regions
+    echo 0 > $targets/0/regions/0/start
+    echo $ram_end > $targets/0/regions/0/end
+    probes=kdamonds/0/contexts/0/monitoring_attrs/probes
+    echo 1 > $probes/nr_probes
+    echo 1 > $probes/0/weight
+    echo 1 > $probes/0/filters/nr_filters
+    echo report_made > $probes/0/filters/0/type
+    echo Y > $probes/0/filters/0/matching
+    echo Y > $probes/0/filters/0/allow
+    echo hw_sample > $probes/0/filters/0/filter_report_type
+    echo $producer_id > $probes/0/filters/0/filter_producer_id
+    echo on > kdamonds/0/state
+
+The probe then counts matching regions in its weighted
+hits sum, which schemes can consume through a
+``probe_hits_wsum`` filter. Accepted samples are visible
+in ``reports/producers/0/perf_event/stats/submit_ok``
+and armed perf events in ``.../stats/cpus_armed``. To clean
+up, turn the kdamond and then the producer off::
+
+    echo off > kdamonds/0/state
+    echo off > reports/producers/0/producer_state
+
+Reports from other producers are ignored by that probe; they
+are not dropped from the report queue.
+
+The ``perf_event/type`` file accepts ``software``, ``hardware``,
+``raw``, or a numeric perf event type. Set ``type`` before
+``config``; names are interpreted using the currently staged
+type, changing ``type`` does not reset other fields, and reads
+return supported names or decimal values.
+
+For a device PMU, read its type from
+``/sys/bus/event_source/devices/<pmu>/type``. For software
+events, ``config`` accepts ``page-faults``, ``minor-faults``,
+and ``major-faults``.
+
+Other events take numeric encodings in ``config``, ``config1``,
+and ``config2``. The encodings come from the selected PMU's
+format. Sampling requires an event that supplies an address
+and supports overflow interrupts.
+
+``sample_period_events`` counts occurrences of the selected
+event. Alternatively, set ``freq`` to 1 and ``sample_freq`` to
+the requested frequency in samples per second.
+
+Per-CPU events cover the supported online CPUs. At arm
+time, CPUs rejecting the event with ``-ENOENT``, ``-ENODEV``,
+``-EINVAL`` or ``-EOPNOTSUPP``, including scoped or
+redirected events, are skipped, so coverage can be partial;
+any other error aborts arming. Arming succeeds only if at
+least one CPU accepts the event; otherwise it fails with
+the rejection error. An event is opened when
+a supported CPU comes online and released when it goes
+offline, so coverage follows CPU hotplug without re-arming.
+Reopening uses the credentials of the arming write, so the
+hotplug caller needs no perf permission. If perf policy
+has tightened since arming, a reopen can fail and that CPU
+stays uncovered; ``cpus_armed`` shows the number of
+armed perf events.
+
+Set ``single_instance`` to 1 to open one event on a supported
+CPU for a system-wide PMU. This is not validated: setting it
+for an ordinary per-CPU event covers only that one CPU, as
+``cpus_armed`` shows. Use it only for scoped, system-wide
+events. If that CPU goes offline, the event follows
+perf/PMU migration where the PMU supports it.
+Where it does not, sampling stops and no event is reopened
+when a CPU comes online. The producer stays armed with
+``cpus_armed`` reading 0, so check that statistic and
+disarm and re-arm the producer to restore sampling.
+
+Writing ``nr_producers`` recreates every producer directory,
+including when growing the count. Staged configuration is
+discarded and recreated directories get new ``producer_id``
+values. The write returns ``-EBUSY`` while a hardware sample
+producer is armed, so disarm producers before resizing. If
+directory creation fails after the old directories are
+removed, all producer directories are removed and
+nr_producers reads 0. Retry the write to
+recreate them.
+
+Arming requires a period of at least 1000 and less than
+2^63, or ``freq=1`` with a nonzero ``sample_freq`` no greater
+than ``/proc/sys/kernel/perf_event_max_sample_rate``. Boolean
+fields accept 0 or 1 at arm time and ``precise_ip`` 0 through
+3; PMU and perf restrictions also fail at arm time. Arming
+errors include ``-EINVAL`` for an invalid combination,
+``-EPERM``/``-EACCES`` for perf permission, ``-ENOENT`` for an
+unknown or filter-rejected PMU, ``-ENODEV``,
+``-EOPNOTSUPP`` for an unsupported PMU
+(including software non-fault, trace, AUX and breakpoint
+events) or
+disabled ``CONFIG_DAMON_PERF_SOURCE``, ``-ENOMEM``, ``-EBUSY``
+for an already enabled producer or exclusive event, and other
+perf/PMU errors passed through unchanged. The ABI document
+lists which errors skip a CPU and which abort arming.
+
+Staging writes reject unknown names, values outside the field
+width, and writes while the producer is on; lock contention
+returns ``-EBUSY``. All staged fields default to zero, except
+``type`` zero reads back as ``hardware``. Config names use the
+type staged at read time as well as write time.
+``wakeup_events`` is passed to perf, with zero becoming
+one. It can affect PMU behavior, but does not set the drain
+cadence described below.
+
+Statistics describe the current armed instance: disarming
+discards them, reads while off return zero, and cumulative
+counts and high-water marks restart for each arm.
+
+Samples reach probes through per-CPU rings and delayed
+drain work:
+
+- Overflow handlers queue addresses in 4096-entry per-CPU
+  rings.
+- Drain work submits them to the report queue, rescheduled
+  20 ms after each drain.
+- Report timestamps use drain time, not access time.
+
+Probe matching follows submission time:
+
+- A ``report_made`` filter matches for about one sample
+  interval after submission.
+- Checks before drain miss the sample; later checks in
+  the window can count it.
+- The window is jiffies-quantized, so one batch can match
+  consecutive checks.
+
+Interval changes also affect probe scoring:
+
+- Changing ``sample_us`` rescales ``probe_hits_wsum``
+  approximately.
+- Intervals tuning does not use probe hits, so it can
+  move ``sample_us`` independently.
+
+The rings and the report queue drop samples independently:
+
+- A full per-CPU ring increments ``ring_dropped``. A nested
+  overflow while the ring writer is busy does the same.
+- A report that loses the report queue lock increments
+  ``submit_busy`` and is discarded.
+- The 1000-entry report queue overwrites its oldest
+  reports. At high sample rates, a report can therefore be
+  evicted before any probe reads it. No statistic counts
+  queue evictions; ``submit_ok`` counts submissions, not
+  reports still present when a probe checks.
+
+Drain batches submit in CPU order, so when a batch
+exceeds the queue size, the earliest CPUs' reports are
+overwritten first; a busy producer can likewise evict
+another producer's reports. Each ring alone can hold
+4095 addresses, over four times the queue size, so one
+busy CPU can evict every other CPU's reports. A report
+is evicted once 1000 newer reports are submitted, while
+a probe check can lag its submission by up to about one
+``sample_us`` window. Compare ``submit_ok`` with probe
+hits before treating missing matches as missing
+accesses.
+
+Other counters are ``submit_inval`` for other submission
+errors and ``no_addr`` for samples without a usable physical
+address. ``ring_hwm_max`` is the peak ring occupancy, at most 4095.
+``cpus_armed`` counts attached events in inactive or
+active state.
 
 .. _tracepoint:
 
