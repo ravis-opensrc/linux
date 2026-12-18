@@ -238,7 +238,33 @@ Date:		Nov 2026
 Contact:	SJ Park <sj@kernel.org>
 Description:	If 'report_made' is written to the 'type' file, writing to and
 		reading from this file sets and gets the 'report_type' of the
-		reports that this filter is working for.
+		reports that this filter is working for.  Reads and writes
+		can return -EBUSY on damon_sysfs_lock contention; they do
+		not wait for the lock.  There is no default:
+		reading before writing, or committing a
+		'report_made' filter without setting this file,
+		fails with -EINVAL.  Staged filter values take
+		effect when the context is committed by turning
+		the kdamond on or writing commit to state.
+
+What:		/sys/kernel/mm/damon/admin/kdamonds/<K>/contexts/<C>/monitoring_attrs/probes/<P>/filters/<F>/filter_producer_id
+Date:		Dec 2026
+Contact:	SJ Park <sj@kernel.org>
+Description:	If 'report_made' is written to the 'type' file, writing a
+		non-zero integer selects only reports tagged with that
+		monotonic producer_id.  0 matches any producer of the
+		selected report type and is the default.  Staged
+		values take effect at context commit.
+		Reads and writes can return -EBUSY on
+		damon_sysfs_lock contention; they do not wait
+		for the lock.  The staged filter_report_type /
+		filter_producer_id pair is not evaluated until
+		commit, so an actor that writes both files and
+		then commits applies the pair together.  A
+		commit or turn-on by another actor between the
+		two writes applies the intermediate pair, so
+		coordinate multi-file updates with anyone who
+		can commit the context.
 
 What:		/sys/kernel/mm/damon/admin/kdamonds/<K>/contexts/<C>/targets/nr_targets
 Date:		Mar 2022
