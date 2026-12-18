@@ -31,9 +31,36 @@ static void damon_test_pa_addr_over_4g(struct kunit *test)
 #endif
 }
 
+static void damon_test_pa_hw_sample_range(struct kunit *test)
+{
+	struct damon_region r = { .ar = { .start = 0x100, .end = 0x101 } };
+	struct damon_report_range range;
+
+	KUNIT_EXPECT_TRUE(test,
+			damon_pa_hw_sample_range(&r, SZ_4K, &range));
+	KUNIT_EXPECT_EQ(test, range.start, 0x100000ULL);
+	KUNIT_EXPECT_EQ(test, range.end, 0x101000ULL);
+
+#ifdef CONFIG_64BIT
+	r.ar.start = U64_MAX / SZ_4K + 1;
+	r.ar.end = r.ar.start + 1;
+	KUNIT_EXPECT_FALSE(test,
+			damon_pa_hw_sample_range(&r, SZ_4K, &range));
+
+	r.ar.start = 0x100;
+	r.ar.end = U64_MAX / SZ_4K + 1;
+	KUNIT_EXPECT_TRUE(test,
+			damon_pa_hw_sample_range(&r, SZ_4K, &range));
+	KUNIT_EXPECT_EQ(test, range.end, U64_MAX);
+#else
+	kunit_info(test, "overflow checks skipped: 32-bit\n");
+#endif
+}
+
 static struct kunit_case damon_paddr_test_cases[] = {
 	KUNIT_CASE(damon_test_pa_core_addr),
 	KUNIT_CASE(damon_test_pa_addr_over_4g),
+	KUNIT_CASE(damon_test_pa_hw_sample_range),
 	{},
 };
 

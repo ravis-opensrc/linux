@@ -3180,7 +3180,7 @@ static ssize_t producer_state_store(struct kobject *kobj,
 {
 	struct damon_sysfs_producer *producer = container_of(kobj,
 			struct damon_sysfs_producer, kobj);
-	struct damon_report report;
+	struct damon_report report = {};
 	int err;
 
 	if (sysfs_streq(buf, "on")) {
@@ -3193,7 +3193,8 @@ static ssize_t producer_state_store(struct kobject *kobj,
 		if (producer->report_type != DAMON_REPORT_TYPE_USER_REPORT)
 			return -EINVAL;
 		report.type = DAMON_REPORT_TYPE_USER_REPORT;
-		report.addr_range = producer->addr_range;
+		report.addr_range.start = producer->addr_range.start;
+		report.addr_range.end = producer->addr_range.end;
 		err = damon_submit_report(&report);
 		if (err)
 			return err;

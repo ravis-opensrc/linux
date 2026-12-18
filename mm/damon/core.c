@@ -182,7 +182,7 @@ struct damon_filter *damon_new_filter(enum damon_filter_type type,
 {
 	struct damon_filter *filter;
 
-	filter = kmalloc_obj(*filter);
+	filter = kzalloc_obj(*filter);
 	if (!filter)
 		return NULL;
 	filter->type = type;
@@ -1934,6 +1934,7 @@ static int damon_commit_filter(struct damon_filter *dst,
 		break;
 	case DAMON_FILTER_TYPE_REPORT_MADE:
 		dst->report_type = src->report_type;
+		dst->report_producer_id = src->report_producer_id;
 		break;
 	default:
 		break;
@@ -1980,6 +1981,8 @@ static int damon_commit_filters(struct damon_probe *dst,
 			break;
 		case DAMON_FILTER_TYPE_REPORT_MADE:
 			new_filter->report_type = src_filter->report_type;
+			new_filter->report_producer_id =
+				src_filter->report_producer_id;
 			break;
 		default:
 			break;
@@ -2729,6 +2732,7 @@ static int damon_submit_report_to(struct damon_report_queue *queue,
 	dst_report->type = report->type;
 	dst_report->addr_range = report->addr_range;
 	dst_report->jiffies = report->jiffies;
+	dst_report->producer_id = report->producer_id;
 	raw_write_seqcount_end(&dst_report->seq);
 	atomic_set_release(&queue->tail, (int)next_tail);
 	/* cmpxchg is known to be faster than xchg */
@@ -2751,7 +2755,31 @@ int damon_submit_report(struct damon_report *report)
 
 static bool damon_report_exist_in(struct damon_report_queue *queue,
 		enum damon_report_type report_type,
-		struct damon_addr_range *addr_range, unsigned long jiffies_old)
+		const struct damon_report_range *addr_range,
+		unsigned long jiffies_old, u64 producer_id);
+
+/**
+ * damon_report_exist_for_producer() - Find if a matching report exists.
+ *
+ * @report_type:	Type of the report.
+ * @addr_range:		Address range of the report.
+ * @jiffies_old:	Oldest jiffies to find the report for.
+ * @producer_id:	Producer ID to match, or 0 for any producer.
+ *
+ * Returns true if a matching report is found, false otherwise.
+ */
+bool damon_report_exist_for_producer(enum damon_report_type report_type,
+		const struct damon_report_range *addr_range,
+		unsigned long jiffies_old, u64 producer_id)
+{
+	return damon_report_exist_in(&damon_report_queue, report_type,
+			addr_range, jiffies_old, producer_id);
+}
+
+static bool damon_report_exist_in(struct damon_report_queue *queue,
+		enum damon_report_type report_type,
+		const struct damon_report_range *addr_range,
+		unsigned long jiffies_old, u64 producer_id)
 {
 	unsigned int idx, nr_read, seq, size;
 	bool found = false;
@@ -2764,8 +2792,9 @@ static bool damon_report_exist_in(struct damon_report_queue *queue,
 	idx = (unsigned int)atomic_read_acquire(&queue->tail) % size;
 	for (nr_read = 0; nr_read < size; nr_read++) {
 		enum damon_report_type r_type;
-		struct damon_addr_range r_range;
+		struct damon_report_range r_range;
 		unsigned long r_jiffies;
+		u64 r_producer_id;
 
 		if (idx)
 			idx--;
@@ -2777,6 +2806,7 @@ static bool damon_report_exist_in(struct damon_report_queue *queue,
 		r_type = queue->reports[idx].type;
 		r_range = queue->reports[idx].addr_range;
 		r_jiffies = queue->reports[idx].jiffies;
+		r_producer_id = queue->reports[idx].producer_id;
 		if (read_seqcount_retry(&queue->reports[idx].seq, seq))
 			continue;
 
@@ -2786,6 +2816,8 @@ static bool damon_report_exist_in(struct damon_report_queue *queue,
 			break;
 		if (r_type != report_type)
 			continue;
+		if (producer_id && r_producer_id != producer_id)
+			continue;
 		if (addr_range->end <= r_range.start ||
 			r_range.end <= addr_range->start)
 			continue;
@@ -2793,22 +2825,6 @@ static bool damon_report_exist_in(struct damon_report_queue *queue,
 		break;
 	}
 	return found;
-}
-
-/**
- * damon_report_exist() - Find if a report of a given condition exists.
- *
- * @report_type:	Type of the report.
- * @addr_range:		Address range of the report.
- * @jiffies_old:	Oldest jiffies to find the report for.
- *
- * Returns true if the report is found, false otherwise.
- */
-bool damon_report_exist(enum damon_report_type report_type,
-		struct damon_addr_range *addr_range, unsigned long jiffies_old)
-{
-	return damon_report_exist_in(&damon_report_queue, report_type,
-			addr_range, jiffies_old);
 }
 
 /*

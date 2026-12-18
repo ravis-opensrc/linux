@@ -2563,8 +2563,8 @@ static void damon_test_report_queue(struct kunit *test)
 		.type = DAMON_REPORT_TYPE_USER_REPORT,
 		.addr_range = { .start = 0, .end = 1 },
 	};
-	struct damon_addr_range first = report.addr_range;
-	struct damon_addr_range *last = &report.addr_range;
+	struct damon_report_range first = report.addr_range;
+	struct damon_report_range *last = &report.addr_range;
 	unsigned long first_at, last_at;
 	unsigned int i;
 
@@ -2572,7 +2572,7 @@ static void damon_test_report_queue(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, damon_submit_report_to(&queue, &report),
 			-EINVAL);
 	KUNIT_EXPECT_FALSE(test, damon_report_exist_in(&queue, report.type,
-			&first, 0));
+			&first, 0, 0));
 
 	queue.reports = kunit_kzalloc(test,
 			4 * sizeof(*queue.reports), GFP_KERNEL);
@@ -2584,9 +2584,9 @@ static void damon_test_report_queue(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, damon_submit_report_to(&queue, &report), 0);
 	first_at = report.jiffies;
 	KUNIT_EXPECT_TRUE(test, damon_report_exist_in(&queue, report.type,
-			&first, first_at));
+			&first, first_at, 0));
 	KUNIT_EXPECT_FALSE(test, damon_report_exist_in(&queue, report.type,
-			&first, first_at + 1));
+			&first, first_at + 1, 0));
 	for (i = 0; i < queue.size; i++) {
 		report.addr_range.start = 10 + i;
 		report.addr_range.end = 11 + i;
@@ -2595,14 +2595,58 @@ static void damon_test_report_queue(struct kunit *test)
 	}
 	last_at = report.jiffies;
 	KUNIT_EXPECT_FALSE(test, damon_report_exist_in(&queue, report.type,
-			&first, first_at));
+			&first, first_at, 0));
 	KUNIT_EXPECT_TRUE(test, damon_report_exist_in(&queue, report.type,
-			last, last_at));
+			last, last_at, 0));
 
 	atomic_set(&queue.lock, 1);
 	KUNIT_EXPECT_EQ(test, damon_submit_report_to(&queue, &report),
 			-EBUSY);
 	atomic_set(&queue.lock, 0);
+}
+
+static void damon_test_report_queue_hw_sample(struct kunit *test)
+{
+	struct damon_report_queue queue = {};
+	struct damon_report hw = {
+		.type = DAMON_REPORT_TYPE_HW_SAMPLE,
+		.addr_range = { .start = 0x100000, .end = 0x101000 },
+		.producer_id = 7,
+	};
+	struct damon_report user = {
+		.type = DAMON_REPORT_TYPE_USER_REPORT,
+		.addr_range = { .start = 0x100000, .end = 0x101000 },
+		.producer_id = 9,
+	};
+	struct damon_report_range range = { .start = 0x100800, .end = 0x102000 };
+	struct damon_report_range cold = { .start = 0x200000, .end = 0x201000 };
+	unsigned long oldest = jiffies - HZ;
+	int i;
+
+	queue.reports = kunit_kzalloc(test,
+			4 * sizeof(*queue.reports), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, queue.reports);
+	for (i = 0; i < 4; i++)
+		seqcount_init(&queue.reports[i].seq);
+	queue.size = 4;
+
+	KUNIT_ASSERT_EQ(test, 0, damon_submit_report_to(&queue, &hw));
+	KUNIT_EXPECT_TRUE(test, damon_report_exist_in(&queue,
+			DAMON_REPORT_TYPE_HW_SAMPLE, &range, oldest, 0));
+	KUNIT_EXPECT_TRUE(test, damon_report_exist_in(&queue,
+			DAMON_REPORT_TYPE_HW_SAMPLE, &range, oldest, 7));
+	KUNIT_EXPECT_FALSE(test, damon_report_exist_in(&queue,
+			DAMON_REPORT_TYPE_HW_SAMPLE, &range, oldest, 8));
+	KUNIT_EXPECT_FALSE(test, damon_report_exist_in(&queue,
+			DAMON_REPORT_TYPE_HW_SAMPLE, &cold, oldest, 0));
+	KUNIT_EXPECT_FALSE(test, damon_report_exist_in(&queue,
+			DAMON_REPORT_TYPE_USER_REPORT, &range, oldest, 0));
+
+	KUNIT_ASSERT_EQ(test, 0, damon_submit_report_to(&queue, &user));
+	KUNIT_EXPECT_TRUE(test, damon_report_exist_in(&queue,
+			DAMON_REPORT_TYPE_USER_REPORT, &range, oldest, 9));
+	KUNIT_EXPECT_FALSE(test, damon_report_exist_in(&queue,
+			DAMON_REPORT_TYPE_USER_REPORT, &range, oldest, 7));
 }
 
 static struct kunit_case damon_test_cases[] = {
@@ -2654,6 +2698,7 @@ static struct kunit_case damon_test_cases[] = {
 	KUNIT_CASE(damon_test_phys_addr),
 	KUNIT_CASE(damon_test_phys_addr_over_4g),
 	KUNIT_CASE(damon_test_report_queue),
+	KUNIT_CASE(damon_test_report_queue_hw_sample),
 	{},
 };
 

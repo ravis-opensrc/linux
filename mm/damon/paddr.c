@@ -198,11 +198,28 @@ static void damon_pa_prep_probes(struct damon_ctx *ctx, bool set_samples)
 	}
 }
 
+/*
+ * Convert a region range in core address units to the physical
+ * byte range that hw_sample reports carry.  Return false when the
+ * start overflows; saturate an overflowing end.
+ */
+static bool damon_pa_hw_sample_range(struct damon_region *r,
+		unsigned long addr_unit, struct damon_report_range *range)
+{
+	if (check_mul_overflow((u64)r->ar.start, addr_unit, &range->start))
+		return false;
+	if (check_mul_overflow((u64)r->ar.end, addr_unit, &range->end))
+		range->end = U64_MAX;
+	return true;
+}
+
 static bool damon_pa_filter_match(struct damon_filter *filter,
-		struct folio *folio, phys_addr_t pa, struct damon_ctx *ctx)
+		struct folio *folio, struct damon_region *r,
+		phys_addr_t pa, struct damon_ctx *ctx)
 {
 	bool matched = false;
-	struct damon_addr_range addr_range;
+	struct damon_report_range addr_range;
+	unsigned long oldest;
 
 	switch (filter->type) {
 	case DAMON_FILTER_TYPE_PGIDLE_UNSET:
@@ -218,11 +235,20 @@ static bool damon_pa_filter_match(struct damon_filter *filter,
 			matched = damon_folio_young(folio) == false;
 		break;
 	case DAMON_FILTER_TYPE_REPORT_MADE:
-		addr_range.start = damon_pa_core_addr(pa, ctx->addr_unit);
-		addr_range.end = addr_range.start + 1;
-		matched = damon_report_exist(filter->report_type, &addr_range,
-				jiffies -
-				usecs_to_jiffies(ctx->attrs.sample_interval));
+		if (filter->report_type == DAMON_REPORT_TYPE_HW_SAMPLE) {
+			if (!damon_pa_hw_sample_range(r, ctx->addr_unit,
+							&addr_range))
+				return !filter->matching;
+		} else {
+			addr_range.start = damon_pa_core_addr(pa, ctx->addr_unit);
+			if (addr_range.start == U64_MAX)
+				return !filter->matching;
+			addr_range.end = addr_range.start + 1;
+		}
+		oldest = jiffies - usecs_to_jiffies(ctx->attrs.sample_interval);
+		matched = damon_report_exist_for_producer(filter->report_type,
+				&addr_range, oldest,
+				filter->report_producer_id);
 		break;
 	default:
 		return damon_ops_filter_match(filter, folio);
@@ -231,13 +257,14 @@ static bool damon_pa_filter_match(struct damon_filter *filter,
 }
 
 static bool damon_pa_filter_pass(struct folio *folio, struct damon_probe *p,
-		phys_addr_t pa, struct damon_ctx *ctx)
+		struct damon_region *r, phys_addr_t pa,
+		struct damon_ctx *ctx)
 {
 	struct damon_filter *f;
 	bool pass = true;
 
 	damon_for_each_filter(f, p) {
-		if (damon_pa_filter_match(f, folio, pa, ctx)) {
+		if (damon_pa_filter_match(f, folio, r, pa, ctx)) {
 			pass = f->allow;
 			break;
 		}
@@ -267,7 +294,7 @@ static unsigned int damon_pa_apply_probes(struct damon_ctx *ctx,
 					ctx->addr_unit);
 			folio = damon_get_folio(PHYS_PFN(pa));
 			damon_for_each_probe(p, ctx) {
-				if (damon_pa_filter_pass(folio, p, pa, ctx))
+				if (damon_pa_filter_pass(folio, p, r, pa, ctx))
 					r->probe_hits[i]++;
 				i++;
 			}

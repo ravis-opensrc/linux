@@ -819,21 +819,38 @@ struct damon_intervals_goal {
  *
  * @DAMON_REPORT_TYPE_NONE:		Not a real report.
  * @DAMON_REPORT_TYPE_USER_REPORT:	User-generated report.
+ * @DAMON_REPORT_TYPE_HW_SAMPLE:	Hardware-sampled memory access report.
  */
 enum damon_report_type {
 	DAMON_REPORT_TYPE_NONE,
 	DAMON_REPORT_TYPE_USER_REPORT,
+	DAMON_REPORT_TYPE_HW_SAMPLE,
+};
+
+/**
+ * struct damon_report_range - Address range carried by a report.
+ * @start:	Start address.
+ * @end:		End address.
+ *
+ * Half-open byte range for hardware samples, logical range
+ * for user reports.
+ */
+struct damon_report_range {
+	u64 start;
+	u64 end;
 };
 
 /**
  * struct damon_report - Data attribute report information.
  *
- * @type:	Type of the report.
  * @addr_range:	The address range of the memory to report for.
+ * @producer_id:	Monotonic producer identifier (0 when untagged).
+ * @type:	Type of the report.
  */
 struct damon_report {
+	struct damon_report_range addr_range;
+	u64 producer_id;
 	enum damon_report_type type;
-	struct damon_addr_range addr_range;
 /* private: */
 	/* when this report is generated */
 	unsigned long jiffies;
@@ -895,8 +912,10 @@ enum damon_filter_type {
  * @memcg_id:	Memcg id of the question if @type is DAMON_FILTER_MEMCG.
  * @range_min:	Minimum value of range arguments.
  * @range_max:	Maximum value of range arguments.
- * @report_type:	Type of the report, if @type is
- *			DAMON_FILTER_TYPE_REPORT_MADE..
+ * @report_type:		Type of the report, if @type is
+ *				DAMON_FILTER_TYPE_REPORT_MADE.
+ * @report_producer_id:		Optional producer identifier to match (0 for
+ *				any producer).
  */
 struct damon_filter {
 	enum damon_filter_type type;
@@ -908,7 +927,10 @@ struct damon_filter {
 			unsigned long range_min;
 			unsigned long range_max;
 		};
-		enum damon_report_type report_type;
+		struct {
+			enum damon_report_type report_type;
+			u64 report_producer_id;
+		};
 	};
 /* private: */
 	/* Siblings list. */
@@ -1361,9 +1383,9 @@ int damon_call(struct damon_ctx *ctx, struct damon_call_control *control);
 int damos_walk(struct damon_ctx *ctx, struct damos_walk_control *control);
 
 int damon_submit_report(struct damon_report *report);
-bool damon_report_exist(enum damon_report_type report_type,
-		struct damon_addr_range *addr_range,
-		unsigned long jiffies_old);
+bool damon_report_exist_for_producer(enum damon_report_type report_type,
+		const struct damon_report_range *addr_range,
+		unsigned long jiffies_old, u64 producer_id);
 
 void damon_report_access(struct damon_access_report *report);
 #ifdef CONFIG_MMU

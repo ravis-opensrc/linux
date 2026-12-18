@@ -543,7 +543,7 @@ static bool damon_va_filter_match(struct damon_filter *filter,
 		struct damon_ctx *ctx)
 {
 	bool matched = false;
-	struct damon_addr_range addr_range;
+	struct damon_report_range addr_range;
 
 	switch (filter->type) {
 	case DAMON_FILTER_TYPE_PGIDLE_UNSET:
@@ -563,9 +563,11 @@ static bool damon_va_filter_match(struct damon_filter *filter,
 	case DAMON_FILTER_TYPE_REPORT_MADE:
 		addr_range.start = addr;
 		addr_range.end = addr_range.start + 1;
-		matched = damon_report_exist(filter->report_type, &addr_range,
+		matched = damon_report_exist_for_producer(filter->report_type,
+				&addr_range,
 				jiffies - usecs_to_jiffies(
-					ctx->attrs.sample_interval));
+					ctx->attrs.sample_interval),
+				filter->report_producer_id);
 		break;
 	default:
 		return damon_ops_filter_match(filter, folio);
