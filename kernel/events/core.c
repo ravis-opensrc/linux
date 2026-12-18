@@ -11851,20 +11851,16 @@ static void perf_event_free_filter(struct perf_event *event)
 	ftrace_profile_free_filter(event);
 }
 
-/*
- * returns true if the event is a tracepoint, or a kprobe/upprobe created
- * with perf_event_open()
- */
-static inline bool perf_event_is_tracing(struct perf_event *event)
+static inline bool perf_pmu_is_tracing(struct pmu *pmu)
 {
-	if (event->pmu == &perf_tracepoint)
+	if (pmu == &perf_tracepoint)
 		return true;
 #ifdef CONFIG_KPROBE_EVENTS
-	if (event->pmu == &perf_kprobe)
+	if (pmu == &perf_kprobe)
 		return true;
 #endif
 #ifdef CONFIG_UPROBE_EVENTS
-	if (event->pmu == &perf_uprobe)
+	if (pmu == &perf_uprobe)
 		return true;
 #endif
 	return false;
@@ -11879,7 +11875,7 @@ static int __perf_event_set_bpf_prog(struct perf_event *event,
 	if (event->state <= PERF_EVENT_STATE_REVOKED)
 		return -ENODEV;
 
-	if (!perf_event_is_tracing(event))
+	if (!perf_pmu_is_tracing(event->pmu))
 		return perf_event_set_bpf_handler(event, prog, bpf_cookie);
 
 	is_kprobe = event->tp_event->flags & TRACE_EVENT_FL_KPROBE;
@@ -11945,7 +11941,7 @@ void perf_event_free_bpf_prog(struct perf_event *event)
 	if (!event->prog)
 		return;
 
-	if (!perf_event_is_tracing(event)) {
+	if (!perf_pmu_is_tracing(event->pmu)) {
 		perf_event_free_bpf_handler(event);
 		return;
 	}
@@ -12405,7 +12401,7 @@ static int perf_event_set_filter(struct perf_event *event, void __user *arg)
 		return PTR_ERR(filter_str);
 
 #ifdef CONFIG_EVENT_TRACING
-	if (perf_event_is_tracing(event)) {
+	if (perf_pmu_is_tracing(event->pmu)) {
 		ret = perf_allow_kernel();
 		if (!ret) {
 			struct perf_event_context *ctx = event->ctx;
@@ -14615,6 +14611,159 @@ err:
 	return ERR_PTR(err);
 }
 EXPORT_SYMBOL_GPL(perf_event_create_kernel_counter);
+
+static bool perf_phys_pmu_supported(struct pmu *pmu, u64 config)
+{
+	if (pmu == &perf_swevent &&
+		config != PERF_COUNT_SW_PAGE_FAULTS &&
+		config != PERF_COUNT_SW_PAGE_FAULTS_MIN &&
+		config != PERF_COUNT_SW_PAGE_FAULTS_MAJ)
+		return false;
+	if (pmu->type == PERF_TYPE_BREAKPOINT)
+		return false;
+	/*
+	 * perf_pmu_is_tracing() lives under CONFIG_EVENT_TRACING;
+	 * reject trace probes by type/name so the check also
+	 * holds without it.
+	 */
+	if (pmu->type == PERF_TYPE_TRACEPOINT ||
+	    (pmu->name && (!strcmp(pmu->name, "kprobe") ||
+			   !strcmp(pmu->name, "uprobe"))))
+		return false;
+	return pmu != &perf_cpu_clock && pmu != &perf_task_clock &&
+		!pmu->setup_aux &&
+		!(pmu->capabilities & (PERF_PMU_CAP_NO_INTERRUPT |
+				PERF_PMU_CAP_ITRACE));
+}
+
+/*
+ * Disabled PHYS_ADDR sampler only, wakeup_events >= 1 (zero
+ * can route precise samples to a nonexistent ring), and only
+ * exclude_kernel/hv among exclude flags.  config, config1
+ * and config2 are passed unchecked; reject other fields
+ * perf_event_alloc() would trust.
+ */
+static bool perf_phys_attr_valid(struct perf_event_attr *attr)
+{
+	static_assert(sizeof(*attr) == PERF_ATTR_SIZE_VER10,
+			"update whitelist for new perf_event_attr fields");
+	if (attr->size != sizeof(*attr) || !attr->disabled ||
+		attr->sample_type != PERF_SAMPLE_PHYS_ADDR ||
+		!attr->sample_period || !attr->wakeup_events ||
+		(!attr->freq && (attr->sample_period & (1ULL << 63))))
+		return false;
+	if (attr->freq &&
+		attr->sample_freq > sysctl_perf_event_sample_rate)
+		return false;
+
+	return !attr->read_format && !attr->inherit && !attr->pinned &&
+		!attr->exclusive && !attr->exclude_user &&
+		!attr->exclude_idle && !attr->mmap && !attr->comm &&
+		!attr->inherit_stat && !attr->enable_on_exec &&
+		!attr->task && !attr->watermark && !attr->mmap_data &&
+		!attr->sample_id_all && !attr->exclude_host &&
+		!attr->exclude_guest && !attr->exclude_callchain_kernel &&
+		!attr->exclude_callchain_user && !attr->mmap2 &&
+		!attr->comm_exec && !attr->use_clockid &&
+		!attr->context_switch && !attr->write_backward &&
+		!attr->namespaces && !attr->ksymbol && !attr->bpf_event &&
+		!attr->aux_output && !attr->cgroup && !attr->text_poke &&
+		!attr->build_id && !attr->inherit_thread &&
+		!attr->remove_on_exec && !attr->sigtrap &&
+		!attr->defer_callchain && !attr->defer_output &&
+		!attr->__reserved_1 && !attr->bp_type &&
+		!attr->branch_sample_type && !attr->sample_regs_user &&
+		!attr->sample_stack_user && !attr->clockid &&
+		!attr->sample_regs_intr && !attr->aux_watermark &&
+		!attr->sample_max_stack && !attr->aux_sample_size &&
+		!attr->aux_action && !attr->sig_data && !attr->config3 &&
+		!attr->config4 && !attr->sample_simd_regs_enabled &&
+		!attr->sample_simd_pred_reg_qwords &&
+		!attr->sample_simd_vec_reg_qwords && !attr->__reserved_2 &&
+		!attr->__reserved_4 && !attr->sample_simd_pred_reg_intr &&
+		!attr->sample_simd_pred_reg_user &&
+		!attr->sample_simd_vec_reg_intr &&
+		!attr->sample_simd_vec_reg_user;
+}
+
+/*
+ * Open a disabled per-CPU PHYS_ADDR sampler for userspace;
+ * trace/AUX and non-fault software events are rejected.
+ */
+struct perf_event *
+perf_event_create_kernel_phys_counter(struct perf_event_attr *attr, int cpu,
+				perf_overflow_handler_t callback,
+				void *context)
+{
+	struct perf_event *event;
+	struct pmu *pmu;
+	bool extended_type = false;
+	u32 type;
+	int err;
+
+	if (!attr || !callback || (unsigned int)cpu >= nr_cpu_ids ||
+		!perf_phys_attr_valid(attr))
+		return ERR_PTR(-EINVAL);
+
+	err = security_perf_event_open(PERF_SECURITY_OPEN);
+	if (!err)
+		err = perf_allow_kernel();
+	if (!err)
+		err = perf_allow_cpu();
+	if (err)
+		return ERR_PTR(err);
+
+	type = attr->type;
+	if (type == PERF_TYPE_HARDWARE || type == PERF_TYPE_HW_CACHE) {
+		type = attr->config >> PERF_PMU_TYPE_SHIFT;
+		if (!type)
+			type = PERF_TYPE_RAW;
+		else
+			extended_type = true;
+	}
+
+	guard(srcu)(&pmus_srcu);
+	scoped_guard (rcu)
+		pmu = idr_find(&pmu_idr, type);
+	if ((extended_type || type >= PERF_TYPE_MAX) && !pmu)
+		return ERR_PTR(-ENOENT);
+	if (pmu && !perf_phys_pmu_supported(pmu, attr->config))
+		return ERR_PTR(-EOPNOTSUPP);
+	/*
+	 * An explicitly selected PMU, by type or by the extended type
+	 * encoded in config for a hybrid PMU, must not be armed on a
+	 * CPU its filter rejects: perf would create the event but
+	 * never schedule it there.
+	 */
+	if (pmu && (attr->type == type || extended_type) &&
+		pmu->filter && pmu->filter(pmu, cpu))
+		return ERR_PTR(-ENOENT);
+
+	event = perf_event_create_kernel_counter(attr, cpu, NULL, callback,
+						context);
+	if (IS_ERR(event))
+		return event;
+
+	/*
+	 * Recheck the PMU perf actually attached, which can differ
+	 * from the resolved one after forwarding or fallback.
+	 */
+	if (!perf_phys_pmu_supported(event->pmu, event->attr.config)) {
+		perf_event_release_kernel(event);
+		return ERR_PTR(-EOPNOTSUPP);
+	}
+	if (extended_type && event->pmu != pmu) {
+		perf_event_release_kernel(event);
+		return ERR_PTR(-ENOENT);
+	}
+	if (event->pmu->filter && event->cpu >= 0 &&
+		event->pmu->filter(event->pmu, event->cpu)) {
+		perf_event_release_kernel(event);
+		return ERR_PTR(-ENOENT);
+	}
+
+	return event;
+}
 
 static void __perf_pmu_remove(struct perf_event_context *ctx, struct pmu *pmu,
 			      struct list_head *events)
