@@ -3,6 +3,7 @@
  * DAMON sysfs Interface
  */
 
+#include <linux/perf_event.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 
@@ -3161,7 +3162,15 @@ static const struct kobj_type damon_sysfs_kdamonds_ktype = {
 	.default_groups = damon_sysfs_kdamonds_groups,
 };
 
-/* producer dir */
+/* producer perf_event dir */
+
+struct damon_sysfs_producer;
+
+struct damon_sysfs_perf_event {
+	struct kobject kobj;
+	struct damon_sysfs_producer *producer;
+	struct damon_perf_producer_cfg cfg;
+};
 
 struct damon_sysfs_producer {
 	struct kobject kobj;
@@ -3169,9 +3178,312 @@ struct damon_sysfs_producer {
 	bool enabled;
 	u64 producer_id;
 	struct damon_addr_range addr_range;
+	struct damon_perf_producer *perf_producer;
+	struct damon_sysfs_perf_event *perf_event;
 };
 
 static atomic64_t damon_sysfs_next_producer_id = ATOMIC64_INIT(0);
+
+struct damon_sysfs_perf_event_attr {
+	struct kobj_attribute attr;
+	size_t offset;
+	bool is_u64;
+};
+
+static const char * const perf_type_names[] = {
+	[PERF_TYPE_HARDWARE] = "hardware",
+	[PERF_TYPE_SOFTWARE] = "software",
+	[PERF_TYPE_RAW] = "raw",
+};
+
+static const char * const perf_sw_fault_names[] = {
+	[PERF_COUNT_SW_PAGE_FAULTS] = "page-faults",
+	[PERF_COUNT_SW_PAGE_FAULTS_MIN] = "minor-faults",
+	[PERF_COUNT_SW_PAGE_FAULTS_MAJ] = "major-faults",
+};
+
+static const char * const *perf_event_names(struct damon_sysfs_perf_event *pe,
+					size_t offset, size_t *count)
+{
+	if (offset == offsetof(struct damon_perf_producer_cfg, type)) {
+		*count = ARRAY_SIZE(perf_type_names);
+		return perf_type_names;
+	}
+	if (offset == offsetof(struct damon_perf_producer_cfg, config) &&
+		pe->cfg.type == PERF_TYPE_SOFTWARE) {
+		*count = ARRAY_SIZE(perf_sw_fault_names);
+		return perf_sw_fault_names;
+	}
+	*count = 0;
+	return NULL;
+}
+
+static ssize_t perf_event_attr_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	struct damon_sysfs_perf_event *pe = container_of(kobj,
+			struct damon_sysfs_perf_event, kobj);
+	struct damon_sysfs_perf_event_attr *pattr = container_of(attr,
+			struct damon_sysfs_perf_event_attr, attr);
+	void *field = (char *)&pe->cfg + pattr->offset;
+	const char * const *names;
+	size_t nr_names;
+	u64 value;
+	ssize_t len;
+
+	if (!mutex_trylock(&damon_sysfs_lock))
+		return -EBUSY;
+	names = perf_event_names(pe, pattr->offset, &nr_names);
+	value = pattr->is_u64 ? *(u64 *)field : *(u32 *)field;
+	if (value < nr_names && names[value])
+		len = sysfs_emit(buf, "%s\n", names[value]);
+	else if (pattr->is_u64)
+		len = sysfs_emit(buf, "%llu\n",
+				(unsigned long long)*(u64 *)field);
+	else
+		len = sysfs_emit(buf, "%u\n", *(u32 *)field);
+	mutex_unlock(&damon_sysfs_lock);
+	return len;
+}
+
+static ssize_t perf_event_attr_store(struct kobject *kobj,
+				struct kobj_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct damon_sysfs_perf_event *pe = container_of(kobj,
+			struct damon_sysfs_perf_event, kobj);
+	struct damon_sysfs_perf_event_attr *pattr = container_of(attr,
+			struct damon_sysfs_perf_event_attr, attr);
+	void *field = (char *)&pe->cfg + pattr->offset;
+	const char * const *names;
+	size_t nr_names, i;
+	int err = 0;
+
+	if (!mutex_trylock(&damon_sysfs_lock))
+		return -EBUSY;
+	if (pe->producer->enabled) {
+		mutex_unlock(&damon_sysfs_lock);
+		return -EBUSY;
+	}
+	names = perf_event_names(pe, pattr->offset, &nr_names);
+	for (i = 0; i < nr_names; i++) {
+		if (names[i] && sysfs_streq(buf, names[i])) {
+			if (pattr->is_u64)
+				*(u64 *)field = i;
+			else
+				*(u32 *)field = i;
+			goto out;
+		}
+	}
+	if (pattr->is_u64)
+		err = kstrtou64(buf, 0, field);
+	else
+		err = kstrtou32(buf, 0, field);
+out:
+	mutex_unlock(&damon_sysfs_lock);
+	return err ? err : count;
+}
+
+static int damon_sysfs_read_perf_stats(struct kobject *kobj,
+				struct damon_perf_producer_stats *stats)
+{
+	struct damon_sysfs_perf_event *pe = container_of(kobj,
+			struct damon_sysfs_perf_event, kobj);
+	int err;
+
+	if (!mutex_trylock(&damon_sysfs_lock))
+		return -EBUSY;
+	/*
+	 * damon_sysfs_lock serializes against explicit disarm;
+	 * the child's parent reference and kernfs deactivation
+	 * exclude release disarm.  get_stats() trylocks the
+	 * producers lock, so this never waits behind hotplug.
+	 */
+	err = damon_perf_producer_get_stats(
+			pe->producer->perf_producer, stats);
+	mutex_unlock(&damon_sysfs_lock);
+	return err;
+}
+
+static struct damon_sysfs_perf_event_attr damon_sysfs_perf_event_attrs[] = {
+	{
+		.attr = __ATTR(type, 0600, perf_event_attr_show,
+			perf_event_attr_store),
+		.offset = offsetof(struct damon_perf_producer_cfg, type),
+		.is_u64 = false,
+	},
+	{
+		.attr = __ATTR(config, 0600, perf_event_attr_show,
+			perf_event_attr_store),
+		.offset = offsetof(struct damon_perf_producer_cfg, config),
+		.is_u64 = true,
+	},
+	{
+		.attr = __ATTR(config1, 0600, perf_event_attr_show,
+			perf_event_attr_store),
+		.offset = offsetof(struct damon_perf_producer_cfg, config1),
+		.is_u64 = true,
+	},
+	{
+		.attr = __ATTR(config2, 0600, perf_event_attr_show,
+			perf_event_attr_store),
+		.offset = offsetof(struct damon_perf_producer_cfg, config2),
+		.is_u64 = true,
+	},
+	{
+		.attr = __ATTR(sample_period_events, 0600, perf_event_attr_show,
+			perf_event_attr_store),
+		.offset = offsetof(struct damon_perf_producer_cfg,
+				sample_period),
+		.is_u64 = true,
+	},
+	{
+		.attr = __ATTR(freq, 0600, perf_event_attr_show,
+			perf_event_attr_store),
+		.offset = offsetof(struct damon_perf_producer_cfg, freq),
+		.is_u64 = false,
+	},
+	{
+		.attr = __ATTR(sample_freq, 0600, perf_event_attr_show,
+			perf_event_attr_store),
+		.offset = offsetof(struct damon_perf_producer_cfg, sample_freq),
+		.is_u64 = true,
+	},
+	{
+		.attr = __ATTR(precise_ip, 0600, perf_event_attr_show,
+			perf_event_attr_store),
+		.offset = offsetof(struct damon_perf_producer_cfg, precise_ip),
+		.is_u64 = false,
+	},
+	{
+		.attr = __ATTR(wakeup_events, 0600, perf_event_attr_show,
+			perf_event_attr_store),
+		.offset = offsetof(struct damon_perf_producer_cfg,
+				wakeup_events),
+		.is_u64 = false,
+	},
+	{
+		.attr = __ATTR(exclude_kernel, 0600, perf_event_attr_show,
+			perf_event_attr_store),
+		.offset = offsetof(struct damon_perf_producer_cfg,
+				exclude_kernel),
+		.is_u64 = false,
+	},
+	{
+		.attr = __ATTR(exclude_hv, 0600, perf_event_attr_show,
+			perf_event_attr_store),
+		.offset = offsetof(struct damon_perf_producer_cfg, exclude_hv),
+		.is_u64 = false,
+	},
+	{
+		.attr = __ATTR(single_instance, 0600, perf_event_attr_show,
+			perf_event_attr_store),
+		.offset = offsetof(struct damon_perf_producer_cfg,
+				single_instance),
+		.is_u64 = false,
+	},
+};
+
+#define DAMON_SYSFS_PERF_STAT(_name, _fmt) \
+static ssize_t _name##_show(struct kobject *kobj, \
+		struct kobj_attribute *attr, char *buf) \
+{ \
+	struct damon_perf_producer_stats stats; \
+	int err = damon_sysfs_read_perf_stats(kobj, &stats); \
+\
+	return err ? err : sysfs_emit(buf, _fmt "\n", \
+				(unsigned long long)stats._name); \
+}
+
+DAMON_SYSFS_PERF_STAT(submit_ok, "%llu")
+DAMON_SYSFS_PERF_STAT(submit_busy, "%llu")
+DAMON_SYSFS_PERF_STAT(submit_inval, "%llu")
+DAMON_SYSFS_PERF_STAT(no_addr, "%llu")
+DAMON_SYSFS_PERF_STAT(ring_dropped, "%llu")
+DAMON_SYSFS_PERF_STAT(ring_hwm_max, "%llu")
+DAMON_SYSFS_PERF_STAT(cpus_armed, "%llu")
+
+static struct kobj_attribute damon_sysfs_perf_event_submit_ok =
+	__ATTR_RO_MODE(submit_ok, 0400);
+static struct kobj_attribute damon_sysfs_perf_event_submit_busy =
+	__ATTR_RO_MODE(submit_busy, 0400);
+static struct kobj_attribute damon_sysfs_perf_event_submit_inval =
+	__ATTR_RO_MODE(submit_inval, 0400);
+static struct kobj_attribute damon_sysfs_perf_event_no_addr =
+	__ATTR_RO_MODE(no_addr, 0400);
+static struct kobj_attribute damon_sysfs_perf_event_ring_dropped =
+	__ATTR_RO_MODE(ring_dropped, 0400);
+static struct kobj_attribute damon_sysfs_perf_event_ring_hwm_max =
+	__ATTR_RO_MODE(ring_hwm_max, 0400);
+static struct kobj_attribute damon_sysfs_perf_event_cpus_armed =
+	__ATTR_RO_MODE(cpus_armed, 0400);
+
+static struct attribute *damon_sysfs_perf_event_stats_attrs[] = {
+	&damon_sysfs_perf_event_submit_ok.attr,
+	&damon_sysfs_perf_event_submit_busy.attr,
+	&damon_sysfs_perf_event_submit_inval.attr,
+	&damon_sysfs_perf_event_no_addr.attr,
+	&damon_sysfs_perf_event_ring_dropped.attr,
+	&damon_sysfs_perf_event_ring_hwm_max.attr,
+	&damon_sysfs_perf_event_cpus_armed.attr,
+	NULL,
+};
+
+static struct attribute *damon_sysfs_perf_event_group_attrs[] = {
+	&damon_sysfs_perf_event_attrs[0].attr.attr,
+	&damon_sysfs_perf_event_attrs[1].attr.attr,
+	&damon_sysfs_perf_event_attrs[2].attr.attr,
+	&damon_sysfs_perf_event_attrs[3].attr.attr,
+	&damon_sysfs_perf_event_attrs[4].attr.attr,
+	&damon_sysfs_perf_event_attrs[5].attr.attr,
+	&damon_sysfs_perf_event_attrs[6].attr.attr,
+	&damon_sysfs_perf_event_attrs[7].attr.attr,
+	&damon_sysfs_perf_event_attrs[8].attr.attr,
+	&damon_sysfs_perf_event_attrs[9].attr.attr,
+	&damon_sysfs_perf_event_attrs[10].attr.attr,
+	&damon_sysfs_perf_event_attrs[11].attr.attr,
+	NULL,
+};
+
+static const struct attribute_group damon_sysfs_perf_event_cfg_group = {
+	.attrs = damon_sysfs_perf_event_group_attrs,
+};
+
+static const struct attribute_group damon_sysfs_perf_event_stats_group = {
+	.name = "stats",
+	.attrs = damon_sysfs_perf_event_stats_attrs,
+};
+
+static const struct attribute_group *damon_sysfs_perf_event_groups[] = {
+	&damon_sysfs_perf_event_cfg_group,
+	&damon_sysfs_perf_event_stats_group,
+	NULL,
+};
+
+static void damon_sysfs_perf_event_release(struct kobject *kobj)
+{
+	kfree(container_of(kobj, struct damon_sysfs_perf_event, kobj));
+}
+
+static const struct kobj_type damon_sysfs_perf_event_ktype = {
+	.release = damon_sysfs_perf_event_release,
+	.sysfs_ops = &kobj_sysfs_ops,
+	.default_groups = damon_sysfs_perf_event_groups,
+};
+
+static struct damon_sysfs_perf_event *
+damon_sysfs_perf_event_alloc(struct damon_sysfs_producer *producer)
+{
+	struct damon_sysfs_perf_event *pe;
+
+	pe = kzalloc_obj(*pe);
+	if (!pe)
+		return NULL;
+	pe->producer = producer;
+	return pe;
+}
+
+/* producer dir */
 
 static struct damon_sysfs_producer *damon_sysfs_producer_alloc(void)
 {
@@ -3184,6 +3496,34 @@ static struct damon_sysfs_producer *damon_sysfs_producer_alloc(void)
 	producer->producer_id =
 		atomic64_inc_return(&damon_sysfs_next_producer_id);
 	return producer;
+}
+
+static int damon_sysfs_producer_add_dirs(struct damon_sysfs_producer *producer)
+{
+	struct damon_sysfs_perf_event *pe;
+	int err;
+
+	pe = damon_sysfs_perf_event_alloc(producer);
+	if (!pe)
+		return -ENOMEM;
+
+	err = kobject_init_and_add(&pe->kobj, &damon_sysfs_perf_event_ktype,
+				&producer->kobj, "perf_event");
+	if (err) {
+		kobject_put(&pe->kobj);
+		return err;
+	}
+	producer->perf_event = pe;
+	return 0;
+}
+
+static void damon_sysfs_producer_rm_dirs(struct damon_sysfs_producer *producer)
+{
+	if (!producer->perf_event)
+		return;
+	kobject_del(&producer->perf_event->kobj);
+	kobject_put(&producer->perf_event->kobj);
+	producer->perf_event = NULL;
 }
 
 static ssize_t producer_id_show(struct kobject *kobj,
@@ -3398,6 +3738,7 @@ static void damon_sysfs_producers_rm_dirs(
 	int i;
 
 	for (i = 0; i < producers->nr; i++) {
+		damon_sysfs_producer_rm_dirs(producers_arr[i]);
 		kobject_del(&producers_arr[i]->kobj);
 		kobject_put(&producers_arr[i]->kobj);
 	}
@@ -3433,6 +3774,14 @@ static int damon_sysfs_producers_add_dirs(
 				&damon_sysfs_producer_ktype, &producers->kobj,
 				"%d", i);
 		if (err) {
+			kobject_put(&producer->kobj);
+			damon_sysfs_producers_rm_dirs(producers);
+			return err;
+		}
+
+		err = damon_sysfs_producer_add_dirs(producer);
+		if (err) {
+			kobject_del(&producer->kobj);
 			kobject_put(&producer->kobj);
 			damon_sysfs_producers_rm_dirs(producers);
 			return err;

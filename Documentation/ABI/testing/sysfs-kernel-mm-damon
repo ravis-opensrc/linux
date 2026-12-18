@@ -240,7 +240,8 @@ Description:	If 'report_made' is written to the 'type' file, writing to and
 		reading from this file sets and gets the 'report_type' of the
 		reports that this filter is working for.  Reads and writes
 		can return -EBUSY on damon_sysfs_lock contention; they do
-		not wait for the lock.  There is no default:
+		not wait for the lock.  Only 'user_report' is accepted;
+		other values return -EINVAL.  There is no default:
 		reading before writing, or committing a
 		'report_made' filter without setting this file,
 		fails with -EINVAL.  Staged filter values take
@@ -774,6 +775,54 @@ Description:	A file for requesting actions including enablement and
 		damon_sysfs_lock contention; they do not wait for the
 		lock.  Refer to
 		Documentation/admin-guide/mm/damon/usage.rst for more details.
+
+What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/perf_event/{type,config,config1,config2,sample_period_events,freq,sample_freq,precise_ip,wakeup_events,exclude_kernel,exclude_hv,single_instance}
+Date:		Dec 2026
+Contact:	SJ Park <sj@kernel.org>
+Description:	Perf event attributes staged for an 'hw_sample' report
+		producer.  All staged fields are initially zero, so type
+		initially reads 'hardware' (PERF_TYPE_HARDWARE is 0) and
+		the other fields read 0.  Writes require the producer to
+		be off and return -EBUSY while it is on.  Reads and
+		writes can return -EBUSY on
+		damon_sysfs_lock contention; they do not wait for the
+		lock.  Numeric input accepts base prefixes; values are
+		unsigned 32-bit integers except config, config1, config2,
+		sample_period_events and sample_freq, which are unsigned
+		64-bit integers.
+
+		type also accepts hardware, software and raw.  When the
+		staged type is software, config also accepts page-faults,
+		minor-faults and major-faults.  Reads return a name when
+		the staged value has one under the currently staged type,
+		otherwise a decimal number; in particular, whether config
+		reads as a page-fault name depends on the type staged at
+		read time, not only on the type staged when config was
+		written.  Set type before config so that a config name is
+		interpreted under the intended type.  Changing type does
+		not reset config or other staged fields.  Device PMU types
+		and config encodings are PMU-specific.  For a hybrid PMU
+		with type hardware (0) or hw_cache (3), config[63:32] is
+		the PMU type ID (see
+		/sys/bus/event_source/devices/<pmu>/type) and config[31:0]
+		is the event encoding (for hw_cache, the
+		cache/op/result encoding); PMU type 0 means raw.  Alternatively,
+		stage the PMU type ID directly in type.  config1 and
+		config2 are passed to perf unchecked.
+
+		Staging rejects unknown names and values that do not fit
+		the field width, but does not validate the staged
+		combination; semantic validation happens when the
+		producer is armed.
+
+What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/perf_event/stats/{submit_ok,submit_busy,submit_inval,no_addr,ring_dropped,ring_hwm_max,cpus_armed}
+Date:		Dec 2026
+Contact:	SJ Park <sj@kernel.org>
+Description:	Read-only unsigned 64-bit statistics for the
+		producer's perf event.
+		Reads return zero while the producer is off, and can
+		return -EBUSY on lock contention; they do not
+		wait for the lock.
 
 What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/addr_start
 Date:		Nov 2026
