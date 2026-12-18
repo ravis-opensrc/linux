@@ -240,12 +240,12 @@ Description:	If 'report_made' is written to the 'type' file, writing to and
 		reading from this file sets and gets the 'report_type' of the
 		reports that this filter is working for.  Reads and writes
 		can return -EBUSY on damon_sysfs_lock contention; they do
-		not wait for the lock.  Only 'user_report' is accepted;
-		other values return -EINVAL.  There is no default:
-		reading before writing, or committing a
-		'report_made' filter without setting this file,
-		fails with -EINVAL.  Staged filter values take
-		effect when the context is committed by turning
+		not wait for the lock.  Only 'user_report' and
+		'hw_sample' are accepted; other values return -EINVAL.
+		There is no default: reading before writing, or
+		committing a 'report_made' filter without setting
+		this file, fails with -EINVAL.  Staged filter
+		values take effect at context commit, by turning
 		the kdamond on or writing commit to state.
 
 What:		/sys/kernel/mm/damon/admin/kdamonds/<K>/contexts/<C>/monitoring_attrs/probes/<P>/filters/<F>/filter_producer_id
@@ -742,7 +742,20 @@ Date:		Nov 2026
 Contact:	SJ Park <sj@kernel.org>
 Description:	Writing a number 'N' to this file creates the number of
 		directories for controlling each DAMON report producers
-		named '0' to 'N-1' under the 'producers/' directory.
+		named '0' to 'N-1' under the 'producers/' directory.  Every
+		write recreates all producer directories, including when
+		growing the count: staged perf_event configuration is
+		discarded and each recreated directory gets a new
+		producer_id.  An enabled 'user_report' producer is
+		also discarded by the resize; only armed 'hw_sample'
+		producers block it.  Reads and writes return -EBUSY on
+		damon_sysfs_lock contention, and writes also while any
+		hardware sample producer is armed; they do not wait for
+		the lock.  Disarm
+		hardware sample producers before resizing.  If directory
+		creation fails after the old directories are removed,
+		all producer directories are removed and nr_producers
+		reads 0.  Retry the write to recreate them.
 
 What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/producer_id
 Date:		Dec 2026
@@ -755,21 +768,46 @@ What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/report_type
 Date:		Nov 2026
 Contact:	SJ Park <sj@kernel.org>
 Description:	Writing to and reading from this file sets and gets the type of
-		the reports the producer will generate and submit.
-		Writes can return -EBUSY on damon_sysfs_lock
-		contention; they do not wait for the lock.
+		the reports the producer will generate and submit ('user_report'
+		or 'hw_sample').  The default is 'user_report', and
+		addr_start/addr_end default to 0.  Writes return
+		-EBUSY while the producer is on or on
+		damon_sysfs_lock contention; they do not wait for
+		the lock.  Unknown names return -EINVAL.
 
 What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/producer_state
 Date:		Nov 2026
 Contact:	SJ Park <sj@kernel.org>
-Description:	A file for requesting actions including enablement and
-		disablement of the producer, plus 'submit' for
-		'user_report'.  Writing 'submit' submits one
-		'user_report' report with the staged
-		addr_start/addr_end range.  It returns -EINVAL when
-		the producer is off or its report_type is not
-		'user_report', and -EBUSY when the report queue lock
-		is contended; the report is not queued in either
+Description:	A file for requesting actions including enablement ('on') and
+		disablement ('off') of the producer, plus 'submit' for
+		'user_report'.  For 'hw_sample', writing 'on' arms the staged
+		perf_event configuration and 'off' disarms and
+		drains it.  Arming can return -EOPNOTSUPP (when
+		CONFIG_DAMON_PERF_SOURCE is disabled, or no CPU
+		accepts the event as supported), -EINVAL (invalid
+		staged combination, or any CPU rejects it as
+		invalid when no CPU accepts), -EPERM or -EACCES
+		(perf permission or
+		security policy), -ENOENT (unknown PMU type or
+		filter-rejected CPUs), -ENODEV, -ENOMEM, -EBUSY
+		(already enabled, an exclusive perf event, or lock
+		contention), or another perf/PMU error passed
+		through unchanged.  Arming succeeds only if at
+		least one CPU accepts the event; otherwise it
+		fails with the rejection error.
+		See the perf_event entry below for which errors
+		skip a CPU and which abort arming.  DAMON's local
+		staged-value checks run before the perf permission
+		checks when perf sampling is configured in;
+		PMU-specific rejection can still occur after the
+		permission checks.  Writing 'on'
+		to an already enabled 'hw_sample' producer
+		returns -EBUSY; for 'user_report', it succeeds.
+		Writing 'submit' submits one 'user_report' report with
+		the staged addr_start/addr_end range.  It returns
+		-EINVAL when the producer is off or its report_type is
+		not 'user_report', and -EBUSY when the report queue
+		lock is contended; the report is not queued in either
 		case and the write is not retried.  Unknown actions
 		return -EINVAL.  Writes can also return -EBUSY on
 		damon_sysfs_lock contention; they do not wait for the
@@ -805,24 +843,98 @@ Description:	Perf event attributes staged for an 'hw_sample' report
 		with type hardware (0) or hw_cache (3), config[63:32] is
 		the PMU type ID (see
 		/sys/bus/event_source/devices/<pmu>/type) and config[31:0]
-		is the event encoding (for hw_cache, the
-		cache/op/result encoding); PMU type 0 means raw.  Alternatively,
+		is the event ID; PMU type 0 means raw.  Alternatively,
 		stage the PMU type ID directly in type.  config1 and
 		config2 are passed to perf unchecked.
 
-		Staging rejects unknown names and values that do not fit
-		the field width, but does not validate the staged
+		Staging rejects unknown names with -EINVAL and
+		values that do not fit the field width with
+		-ERANGE, but does not validate the staged
 		combination; semantic validation happens when the
 		producer is armed.
+
+		Arming validates freq, exclude_kernel, exclude_hv and
+		single_instance as 0 or 1, and precise_ip as 0 through 3.
+		With freq=0, sample_period_events must be at least 1000
+		and less than 2^63, counting occurrences of the selected
+		event.  With freq=1, sample_freq must be nonzero and no
+		greater than /proc/sys/kernel/perf_event_max_sample_rate,
+		in samples per second.
+		The unused period or frequency field is ignored, so the
+		zero defaults require a valid period or frequency.  Only
+		page-fault events can be armed with type software.  PMU
+		and perf restrictions can reject valid staged values.
+		Without CONFIG_DAMON_PERF_SOURCE, arming returns
+		-EOPNOTSUPP.  Arming always requires kernel and
+		per-CPU profiling permission, as checked by
+		perf_allow_kernel() and perf_allow_cpu() and
+		governed by perf_event_paranoid, CAP_PERFMON and
+		security policy.  exclude_kernel=1 only excludes
+		kernel contexts from sampling; it does not relax
+		either permission check.
+
+		Each sample requires a physical address.  Set
+		single_instance to 1 for one counter or 0 for per-CPU
+		counters; period or frequency applies to each counter.
+		Zero wakeup_events arms with wakeup_events=1 and
+		watermark=0; nonzero is passed to perf as requested.
+		It can affect PMU behavior, but does not set DAMON's
+		drain cadence.  Opening skips CPUs rejecting the event
+		with -ENOENT, -ENODEV, -EINVAL or -EOPNOTSUPP,
+		including scoped or redirected events in per-CPU
+		mode, so per-CPU coverage can be partial; use
+		single_instance=1 for system-wide PMUs, which
+		stops at the first accepting CPU.  Among those
+		skip errors, if no CPU accepts the event, arming
+		reports -EINVAL if any CPU rejected it as
+		invalid, otherwise -EOPNOTSUPP if any rejected
+		it as unsupported, otherwise the last rejection,
+		such as -ENOENT for an unknown PMU type or
+		filter-rejected CPUs, or -ENODEV when no CPU is
+		online.  Any other error aborts arming
+		immediately, even after some CPUs accepted, and
+		rolls back events already opened: -EPERM or
+		-EACCES from perf permission or security policy,
+		-ENOMEM, -EBUSY for an exclusive event, a CPU
+		hotplug registration error, or any other
+		perf/PMU error passed through unchanged.
+
+		In per-CPU mode, events open and release with CPU
+		hotplug.  Reopening uses the arming write's credentials;
+		if perf policy has tightened, it can fail and leave the
+		CPU uncovered, as cpus_armed shows.  Use
+		single_instance=1 only for scoped, system-wide events;
+		this is not validated, and an ordinary per-CPU event
+		then covers only one CPU, as cpus_armed shows.
+		Single-instance mode opens one event on the first
+		accepting CPU; if it goes
+		offline and perf/PMU migration is unsupported, sampling
+		stops with cpus_armed=0 until disarm and re-arm, with no
+		reopen on CPU online.  Rings cover all possible CPUs, so
+		an overflow on another CPU is still queued.
 
 What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/perf_event/stats/{submit_ok,submit_busy,submit_inval,no_addr,ring_dropped,ring_hwm_max,cpus_armed}
 Date:		Dec 2026
 Contact:	SJ Park <sj@kernel.org>
-Description:	Read-only unsigned 64-bit statistics for the
-		producer's perf event.
-		Reads return zero while the producer is off, and can
-		return -EBUSY on lock contention; they do not
-		wait for the lock.
+Description:	Read-only statistics for the producer's perf event.
+		Counters are unsigned 64-bit except cpus_armed:
+		counts of successful submissions, submissions
+		dropped on a busy report queue, and invalid
+		submissions,
+		samples without a usable physical address (no address, a
+		zero address, or an address greater than
+		U64_MAX - PAGE_SIZE), and entries
+		dropped because a ring was full or its writer was busy
+		with a nested overflow.  ring_hwm_max is the maximum
+		observed occupancy of any ring.  cpus_armed counts
+		attached perf events in inactive or active state.  These are live
+		statistics for the current armed instance: disarming
+		discards them, reads while off return zero, and
+		cumulative counts and the high water mark restart for
+		each arm.  Reads can return -EBUSY on lock
+		contention, including while CPU hotplug
+		reconciliation opens or releases perf events; they
+		do not wait for the lock.
 
 What:		/sys/kernel/mm/damon/admin/reports/producers/<P>/addr_start
 Date:		Nov 2026
@@ -830,7 +942,9 @@ Contact:	SJ Park <sj@kernel.org>
 Description:	Writing an integer to and reading from this file sets and gets
 		the start address of the report to manually generate and
 		submit, depending on the type of the report producer.  Note
-		that the start address is inclusive. Reads and writes are
+		that the start address is inclusive.  The value is stored
+		regardless of report type but ignored for 'hw_sample', whose
+		reports carry the sampled page range. Reads and writes are
 		serialized with report submission and can return -EBUSY on
 		lock contention. Updating the two address files is not an
 		atomic operation; users must coordinate multi-file updates

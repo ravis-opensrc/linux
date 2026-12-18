@@ -1193,6 +1193,10 @@ damon_sysfs_report_type_names[] = {
 		.type = DAMON_REPORT_TYPE_USER_REPORT,
 		.name = "user_report",
 	},
+	{
+		.type = DAMON_REPORT_TYPE_HW_SAMPLE,
+		.name = "hw_sample",
+	},
 };
 
 static ssize_t filter_report_type_show(struct kobject *kobj,
@@ -3564,6 +3568,10 @@ static ssize_t report_type_store(struct kobject *kobj,
 
 	if (!mutex_trylock(&damon_sysfs_lock))
 		return -EBUSY;
+	if (producer->enabled) {
+		mutex_unlock(&damon_sysfs_lock);
+		return -EBUSY;
+	}
 	for (i = 0; i < ARRAY_SIZE(damon_sysfs_report_type_names); i++) {
 		const struct damon_sysfs_report_type_name *type_name;
 
@@ -3600,8 +3608,23 @@ static ssize_t producer_state_store(struct kobject *kobj,
 		return -EBUSY;
 
 	if (sysfs_streq(buf, "on")) {
-		WRITE_ONCE(producer->enabled, true);
+		if (producer->report_type == DAMON_REPORT_TYPE_HW_SAMPLE) {
+			struct damon_perf_producer_cfg *cfg =
+				&producer->perf_event->cfg;
+
+			if (producer->enabled || producer->perf_producer)
+				err = -EBUSY;
+			else
+				err = damon_perf_producer_arm(
+					&producer->perf_producer, cfg,
+					producer->producer_id);
+			if (!err)
+				WRITE_ONCE(producer->enabled, true);
+		} else {
+			WRITE_ONCE(producer->enabled, true);
+		}
 	} else if (sysfs_streq(buf, "off")) {
+		damon_perf_producer_disarm(&producer->perf_producer);
 		WRITE_ONCE(producer->enabled, false);
 	} else if (sysfs_streq(buf, "submit")) {
 		if (!producer->enabled ||
@@ -3688,6 +3711,15 @@ static void damon_sysfs_producer_release(struct kobject *kobj)
 {
 	struct damon_sysfs_producer *producer = container_of(kobj,
 			struct damon_sysfs_producer, kobj);
+
+	/*
+	 * No damon_sysfs_lock acquisition here.  This runs after
+	 * the perf_event child's parent reference is dropped;
+	 * kernfs deactivation on removal drained in-progress
+	 * attribute accesses and blocks new ones, including via
+	 * open files, which hold no kobject reference.
+	 */
+	damon_perf_producer_disarm(&producer->perf_producer);
 	kfree(producer);
 }
 
@@ -3747,11 +3779,29 @@ static void damon_sysfs_producers_rm_dirs(
 	producers->producers_arr = NULL;
 }
 
+static bool damon_sysfs_producers_busy(struct damon_sysfs_producer **producers,
+				int nr_producers)
+{
+	int i;
+
+	for (i = 0; i < nr_producers; i++) {
+		if (producers[i]->perf_producer ||
+		(producers[i]->report_type == DAMON_REPORT_TYPE_HW_SAMPLE &&
+		producers[i]->enabled))
+			return true;
+	}
+	return false;
+}
+
 static int damon_sysfs_producers_add_dirs(
 		struct damon_sysfs_producers *producers, int nr_producers)
 {
 	struct damon_sysfs_producer **producers_arr, *producer;
 	int err, i;
+
+	if (damon_sysfs_producers_busy(producers->producers_arr,
+				producers->nr))
+		return -EBUSY;
 
 	damon_sysfs_producers_rm_dirs(producers);
 	if (!nr_producers)
@@ -3798,8 +3848,13 @@ static ssize_t nr_producers_show(struct kobject *kobj,
 {
 	struct damon_sysfs_producers *producers = container_of(kobj,
 			struct damon_sysfs_producers, kobj);
+	ssize_t len;
 
-	return sysfs_emit(buf, "%d\n", producers->nr);
+	if (!mutex_trylock(&damon_sysfs_lock))
+		return -EBUSY;
+	len = sysfs_emit(buf, "%d\n", producers->nr);
+	mutex_unlock(&damon_sysfs_lock);
+	return len;
 }
 
 static ssize_t nr_producers_store(struct kobject *kobj,
