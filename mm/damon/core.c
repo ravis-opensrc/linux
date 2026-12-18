@@ -2363,20 +2363,11 @@ struct damon_report_queue {
 
 static struct damon_report_queue damon_report_queue;
 
-/**
- * damon_submit_report() - Enqueue a given report to DAMON internal buffer.
- * @report:	The report to enqueue.
- *
- * This function can be called from any context including the NMI context.
- *
- * Return: 0 on success, negative error code otherwise.
- */
-int damon_submit_report(struct damon_report *report)
+static int damon_submit_report_to(struct damon_report_queue *queue,
+		struct damon_report *report)
 {
-	struct damon_report_queue *queue;
 	int lock_old_val;
 
-	queue = &damon_report_queue;
 	report->jiffies = jiffies;
 	lock_old_val = atomic_cmpxchg(&queue->lock, 0, 1);
 	if (lock_old_val)
@@ -2394,24 +2385,27 @@ int damon_submit_report(struct damon_report *report)
 }
 
 /**
- * damon_report_exist() - Find if a report of a given condition exists.
+ * damon_submit_report() - Enqueue a given report to DAMON internal buffer.
+ * @report:	The report to enqueue.
  *
- * @report_type:	Type of the report.
- * @addr_range:		Address range of the report.
- * @jiffies_old:	Oldest jiffies to find the report for.
+ * This function can be called from any context including the NMI context.
  *
- * Returns true if the report is found, false otherwise.
+ * Return: 0 on success, negative error code otherwise.
  */
-bool damon_report_exist(enum damon_report_type report_type,
+int damon_submit_report(struct damon_report *report)
+{
+	return damon_submit_report_to(&damon_report_queue, report);
+}
+
+static bool damon_report_exist_in(struct damon_report_queue *queue,
+		enum damon_report_type report_type,
 		struct damon_addr_range *addr_range, unsigned long jiffies_old)
 {
-	struct damon_report_queue *queue;
 	int lock_old_val;
 	unsigned int idx, nr_read;
 	struct damon_report *report;
 	bool found = false;
 
-	queue = &damon_report_queue;
 	lock_old_val = atomic_cmpxchg(&queue->lock, 0, 1);
 
 	if (lock_old_val)
@@ -2437,6 +2431,23 @@ bool damon_report_exist(enum damon_report_type report_type,
 
 	atomic_cmpxchg(&queue->lock, 1, 0);
 	return found;
+}
+
+/**
+ * damon_report_exist() - Find if a report of a given condition exists.
+ *
+ * @report_type:	Type of the report.
+ * @addr_range:		Address range of the report.
+ * @jiffies_old:	Oldest jiffies to find the report for.
+ *
+ * Returns true if the report is found, false otherwise.
+ */
+bool damon_report_exist(enum damon_report_type report_type,
+			struct damon_addr_range *addr_range,
+			unsigned long jiffies_old)
+{
+	return damon_report_exist_in(&damon_report_queue, report_type,
+			addr_range, jiffies_old);
 }
 
 /*
